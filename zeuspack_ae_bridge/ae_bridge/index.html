@@ -1036,7 +1036,7 @@
       <div class="tunit">
       <div class="trow labeled">
       <button class="tbtn" id="separateBtn"
-              title="Separate: Move the selected shape groups (e.g. Group 1, Rectangle 1) into a new shape layer, keeping look and position.">
+              title="Separate: Move the selected shape groups (e.g. Group 1, Rectangle 1 — nested groups too) into new shape layer(s), keeping look and position.">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
              stroke-linecap="round" stroke-linejoin="round"><path d="M8 7a4 4 0 1 0 8 0a4 4 0 1 0 -8 0"/><path d="M2.5 17a4 4 0 1 0 8 0a4 4 0 1 0 -8 0"/><path d="M13.5 17a4 4 0 1 0 8 0a4 4 0 1 0 -8 0"/></svg>
         <span>Separate</span>
@@ -1055,6 +1055,7 @@
       </button>
       <!-- Options popover for Separate/Combine — opened by the gear. -->
       <div class="tsubrow" id="separateOpts">
+        <span class="tsub" id="separateEach" title="Separate: give every selected group its own new layer. Off: all selected groups go into one new layer together.">One layer each</span>
         <span class="tsub" id="separateCenter" title="After Separate or Combine, move the resulting shape layer's anchor point to the centre of its content (so scale/rotate pivots on its centre)">Center Anchor</span>
       </div>
       </div>

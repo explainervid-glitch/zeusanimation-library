@@ -456,6 +456,10 @@
   var presetsLoaded = false;
   var roots        = [];  // { id, label, path, exists }
   var ROOT_KEY = "zae.presetRoot";
+  // The actual loaded folder path, remembered so a Browse… folder (which isn't
+  // one of the dropdown roots) survives a new project or an AE restart. Preferred
+  // over ROOT_KEY on startup; falls back to the root pick when it's gone.
+  var LASTDIR_KEY = "zae.lastDir";
 
   // ExtendScript hands back platform paths ("C:\Users\…"); <video>/<img> need a
   // file:// URL. encodeURI leaves ':' and '/' alone but '#' would truncate the
@@ -1184,10 +1188,13 @@
   // Refresh button: it rewrites categories.json, which everyone on the shared
   // root reads, so it stays an explicit user action rather than a side effect
   // of every rename/move/delete reload.
-  function loadPresets(dir, prune) {
+  function loadPresets(dir, prune, onFail) {
     showMessage("Scanning…");
     callHost("zae_listPresets", { path: dir, prune: !!prune }, function (r) {
       if (!r.ok) {
+        // A caller can supply a fallback (used on startup when the remembered
+        // folder is gone) instead of surfacing the error.
+        if (typeof onFail === "function") { onFail(); return; }
         // Drop the whole view, not just `presets`. Leaving `view` and
         // `selectedIdx` behind meant a failed scan (an unplugged network root,
         // say) showed an error while still holding the previous folder's
@@ -1202,6 +1209,11 @@
       var prevDir = currentDir;
       currentDir = r.data.path;
       pathSelect.title = currentDir;
+      // Remember the loaded folder so it reopens next time (covers Browse… too).
+      try { localStorage.setItem(LASTDIR_KEY, currentDir); } catch (eLD) {}
+      // Show a browsed folder as its own dropdown entry, so the picker reflects
+      // what's loaded instead of falling back to a listed root.
+      ensureCustomRoot(currentDir);
       renderRoots(currentRootId());
       // A rescan means the files may have been re-saved, so the tooltips read
       // from them are no longer trustworthy. Cheap to drop: they are re-read
@@ -1277,32 +1289,39 @@
       if (!r.ok) { showMessage(esc(r.message), true); return; }
       roots = r.data.roots || [];
 
-      var saved = null;
-      try { saved = localStorage.getItem(ROOT_KEY); } catch (e) {}
-
-      // Preference order: last used → configured default (Zeus) → first that
+      // Pick a dropdown root: last used → configured default (Zeus) → first that
       // exists. The W: drive is often disconnected, so falling through to the
       // local User Presets beats opening onto an error.
-      var pick = null;
-      var candidates = [saved, r.data.defaultId];
-      for (var i = 0; i < candidates.length && !pick; i++) {
-        var c = rootById(candidates[i]);
-        if (c && c.exists && c.path) pick = c;
-      }
-      for (var j = 0; j < roots.length && !pick; j++) {
-        if (roots[j].exists && roots[j].path) pick = roots[j];
+      function rootPick() {
+        var saved = null;
+        try { saved = localStorage.getItem(ROOT_KEY); } catch (e) {}
+        var pick = null;
+        var candidates = [saved, r.data.defaultId];
+        for (var i = 0; i < candidates.length && !pick; i++) {
+          var c = rootById(candidates[i]);
+          if (c && c.exists && c.path) pick = c;
+        }
+        for (var j = 0; j < roots.length && !pick; j++) {
+          if (roots[j].exists && roots[j].path) pick = roots[j];
+        }
+        if (!pick) {
+          renderRoots("");
+          showMessage("No preset folder available. Pick one with Browse…", true);
+          return;
+        }
+        renderRoots(pick.id);
+        if (pick.id !== r.data.defaultId) {
+          log("Preset root → " + pick.label + " (" + r.data.defaultId + " unavailable)", "err");
+        }
+        loadPresets(pick.path);
       }
 
-      if (!pick) {
-        renderRoots("");
-        showMessage("No preset folder available. Pick one with Browse…", true);
-        return;
-      }
-      renderRoots(pick.id);
-      if (pick.id !== r.data.defaultId) {
-        log("Preset root → " + pick.label + " (" + r.data.defaultId + " unavailable)", "err");
-      }
-      loadPresets(pick.path);
+      // Prefer the exact folder loaded last time — this is what keeps a Browse…
+      // folder open across projects/restarts. If it's gone, fall back to a root.
+      var lastDir = null;
+      try { lastDir = localStorage.getItem(LASTDIR_KEY); } catch (eL) {}
+      if (lastDir) loadPresets(lastDir, false, rootPick);
+      else rootPick();
     });
   }
 
@@ -1317,6 +1336,27 @@
     }
     selectRoot(v);
   });
+
+  // Last path segment, for labelling a browsed folder in the dropdown.
+  function folderName(p) {
+    var s = String(p || "").replace(/[\\/]+$/, "");
+    var m = s.split(/[\\/]/);
+    return m[m.length - 1] || s;
+  }
+  // Register (or update) a single "custom" dropdown entry for a browsed folder
+  // that isn't one of the configured roots, so it shows up and reads as selected.
+  function ensureCustomRoot(path) {
+    if (!path) return;
+    var i;
+    for (i = 0; i < roots.length; i++) {
+      if (roots[i].id !== "__custom" && roots[i].path === path) return;  // already a listed root
+    }
+    var entry = { id: "__custom", label: "📁 " + folderName(path), path: path, exists: true };
+    for (i = 0; i < roots.length; i++) {
+      if (roots[i].id === "__custom") { roots[i] = entry; return; }
+    }
+    roots.push(entry);
+  }
 
   // Which listed root the current directory corresponds to (blank after Browse).
   function currentRootId() {
@@ -2266,9 +2306,14 @@
   //   full (noTrim)  — the whole preset, every keyframe (the primary "Apply").
   //   In             — keep only the entrance keyframes (host trims in/out).
   //   Out (reverse)  — entrance keyframes, then time-reversed.
+  // One apply at a time. The buttons disable themselves, but a card double-click
+  // or the right-click menu reach applySelected directly, so guard here too —
+  // otherwise a second click queues a duplicate apply on the same layers.
+  var applyBusy = false;
   function applySelected(reverse, noTrim) {
     var p = view[selectedIdx];
-    if (!p) return;
+    if (!p || applyBusy) return;
+    applyBusy = true;
     var label = noTrim ? "Apply" : reverse ? "Apply Out" : "Apply In";
     applyBtn.disabled = true; applyInBtn.disabled = true; applyOutBtn.disabled = true;
     // A .zfx goes through the richer path: it decodes its embedded .ffx and
@@ -2277,6 +2322,7 @@
     var params = { path: p.path, reverse: !!reverse };
     if (noTrim) params.trim = false;   // host trims by default; full apply opts out
     callHost(fn, params, function (r) {
+      applyBusy = false;
       applyBtn.disabled = false; applyInBtn.disabled = false; applyOutBtn.disabled = false;
       log(label + " " + p.name + " → " + r.message, r.ok ? "ok" : "err");
       var tick = noTrim ? " ✓" : reverse ? " out ✓" : " in ✓";
@@ -2422,8 +2468,23 @@
     paintSeparateCenter();
   });
 
+  // Separate option: one new layer per selected group (default on).
+  var separateEach = document.getElementById("separateEach");
+  var SEPARATE_EACH_KEY = "zae.separateEach";
+  var separateEachOn = true;
+  try { if (localStorage.getItem(SEPARATE_EACH_KEY) === "0") separateEachOn = false; } catch (e) {}
+  function paintSeparateEach() {
+    if (separateEach) separateEach.className = separateEachOn ? "tsub on" : "tsub";
+  }
+  paintSeparateEach();
+  if (separateEach) separateEach.addEventListener("click", function () {
+    separateEachOn = !separateEachOn;
+    try { localStorage.setItem(SEPARATE_EACH_KEY, separateEachOn ? "1" : "0"); } catch (e2) {}
+    paintSeparateEach();
+  });
+
   separateBtn.addEventListener("click", function () {
-    runTool("zae_separateShape", "Separate", { center: separateCenterOn });
+    runTool("zae_separateShape", "Separate", { center: separateCenterOn, each: separateEachOn });
   });
   combineBtn.addEventListener("click", function () {
     runTool("zae_combineShape", "Combine", { center: separateCenterOn });

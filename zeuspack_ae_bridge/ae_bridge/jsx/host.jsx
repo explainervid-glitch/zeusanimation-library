@@ -932,7 +932,8 @@ function zae_listPresets(params) {
 
         acc.presets.sort(function (a, b) {
             if (a.folder !== b.folder) return a.folder < b.folder ? -1 : 1;
-            return a.name.toLowerCase() < b.name.toLowerCase() ? -1 : 1;
+            var an = a.name.toLowerCase(), bn = b.name.toLowerCase();
+            return an < bn ? -1 : (an > bn ? 1 : 0);   // 0 on ties: a consistent comparator
         });
 
         var withPreview = 0;
@@ -2181,8 +2182,12 @@ function zae_applyPresetPlus(params) {
 
         var tmp = new File(Folder.temp.fsName + "/zeuspack_"
                          + (new Date()).getTime() + "_" + Math.floor(Math.random() * 1e6) + ".ffx");
-        if (!_writeBinary(tmp, bin)) return _result(false, "Could not stage the preset payload.");
+        if (!_writeBinary(tmp, bin)) {
+            try { tmp.remove(); } catch (eW) {}   // don't leave a partial file in temp
+            return _result(false, "Could not stage the preset payload.");
+        }
 
+        var isTextPreset = (String(doc.assetType) === "text");
         var restored = null, r = null;
         app.beginUndoGroup(reverse ? "ZeusPack: Apply Preset+ (out)" : "ZeusPack: Apply Preset+ (in)");
         try {
@@ -2208,25 +2213,25 @@ function zae_applyPresetPlus(params) {
                     return restored;
                 }
             });
+
+            // Stamp each applied layer so a later run can recognise what ZeusPack
+            // put there. Both get a marker named just "<preset name>"; Text presets
+            // carry the Control-panel auto-link kind, FX+ a recognition-only kind.
+            // Inside the SAME undo group, so one Ctrl+Z removes preset and marker.
+            if (r && r.applied) {
+                for (var si = 0; si < layers.length; si++) {
+                    try {
+                        if (isTextPreset) _stampTextLayer(layers[si], f.fsName);
+                        else              _stampFxLayer(layers[si], f.fsName);
+                    } catch (eStamp) {}
+                }
+            }
         } finally {
             app.endUndoGroup();
             try { tmp.remove(); } catch (eT) {}
         }
 
         if (!r || !r.applied) return _result(false, "Could not apply to the selected layer(s).");
-
-        // Stamp each applied layer so a later run can recognise what ZeusPack put
-        // there. Text presets get the Control-panel auto-link stamp; FX+ presets
-        // get a plain "ZeusPack FX+ | <name>" flag marker (recognition only).
-        var isTextPreset = (String(doc.assetType) === "text");
-        app.beginUndoGroup(isTextPreset ? "ZeusPack: tag text layer" : "ZeusPack: tag FX+ layer");
-        for (var si = 0; si < layers.length; si++) {
-            try {
-                if (isTextPreset) _stampTextLayer(layers[si], f.fsName);
-                else              _stampFxLayer(layers[si], f.fsName);
-            } catch (eStamp) {}
-        }
-        app.endUndoGroup();
 
         var name = String(doc.name || _stripExt(_baseName(f)));
         var msg  = "Applied " + name + " to " + r.applied + " layer"
@@ -3901,14 +3906,10 @@ function _makeGroupNull(comp, name) {
     var n = comp.layers.addNull(comp.duration);
     try { n.name = name; } catch (eN) {}
     try { n.property("ADBE Transform Group").property("ADBE Anchor Point").setValue([50, 50]); } catch (eA) {}
-    // Visible timeline marker on the spawned null, matching the Text-layer stamp
-    // style ("ZeusPack | <name>"). This is cosmetic/identifying — the machine
+    // Visible timeline marker on the spawned null — just its name ("Group"), kind
+    // "group" in the hidden parameters. Cosmetic/identifying only: the machine
     // recognition of a group null still rides on its layer comment (_GROUP_TAG).
-    try {
-        var mk = n.property("ADBE Marker");
-        var t = 0; try { t = n.inPoint; } catch (eIn) {}
-        if (mk) mk.setValueAtTime(t, new MarkerValue(_TEXT_PREFIX + String(name)));
-    } catch (eMk) {}
+    try { _stampLayerMarker(n, String(name), "", "group", _TEXT_PREFIX + String(name)); } catch (eMk) {}
     return n;
 }
 
@@ -5107,28 +5108,155 @@ function zae_followPath(params) {
 }
 
 // ── Separate shape content ────────────────────────────────────────────────────
-// Move the selected top-level shape groups out of their shape layer into a NEW
-// shape layer, keeping their look and position. The new layer is a duplicate of
+// Move the selected shape groups out of their shape layer into NEW shape
+// layer(s), keeping their look and position. Each new layer is a duplicate of
 // the source (so it inherits the exact same layer transform), then each layer
-// keeps only its half of the groups: no coordinate math, position is exact.
+// keeps only its share of the content: no coordinate math, position is exact.
+// Groups nested inside other groups work too — the copy keeps the parent
+// group(s) as a wrapper (their transform, fills, strokes and operators), so a
+// nested group still renders exactly as it did.
 
-// Climb from a selected property to the top-level "Group" it lives in — the
-// ADBE Vector Group whose parent is the Root Vectors Group. null if the property
-// isn't inside a top-level shape group. Compares matchName, not object identity,
-// because parentProperty hands back a fresh wrapper each call.
-function _topLevelVectorGroup(pr) {
-    var cur = pr, guard = 0;
-    while (cur && guard++ < 64) {
+var _VGROUP = "ADBE Vector Group";
+var _VROOT  = "ADBE Root Vectors Group";
+function _mnOf(p) { try { return String(p.matchName || ""); } catch (e) { return ""; } }
+function _isIndexed(p) { try { return p.propertyType === PropertyType.INDEXED_GROUP; } catch (e) { return false; } }
+
+// Resolve a selected property to its shape "unit": the nearest Vector Group at
+// or above it (selecting a Fill or a Transform value inside "Group 2" means
+// Group 2). Returns { layer, path, key } where path is the propertyIndex chain
+// from the layer's Contents down to that group, or null for anything outside a
+// shape group. Compares matchName, not object identity, because parentProperty
+// hands back a fresh wrapper each call.
+function _shapeUnitOf(pr) {
+    var cur = pr, grp = null, guard = 0;
+    while (cur && guard++ < 128) {
+        var mn = _mnOf(cur);
+        if (mn === _VROOT) break;
+        if (!grp && mn === _VGROUP) grp = cur;
         var par = null; try { par = cur.parentProperty; } catch (e) { par = null; }
-        if (!par) return null;
-        var pmn = ""; try { pmn = String(par.matchName || ""); } catch (e2) {}
-        if (pmn === "ADBE Root Vectors Group") {
-            var mn = ""; try { mn = String(cur.matchName || ""); } catch (e3) {}
-            return (mn === "ADBE Vector Group") ? cur : null;
-        }
+        if (!par) return null;               // reached the layer: not shape content
         cur = par;
     }
-    return null;
+    if (!grp || !cur || _mnOf(cur) !== _VROOT) return null;
+    var path = [], n = grp; guard = 0;
+    while (n && guard++ < 128 && _mnOf(n) !== _VROOT) {
+        var pi = 0; try { pi = n.propertyIndex; } catch (eI) {}
+        if (!pi) return null;
+        path.unshift(pi);
+        try { n = n.parentProperty; } catch (eP) { return null; }
+    }
+    var layer = null; try { layer = cur.parentProperty; } catch (eL) {}
+    if (!layer) return null;
+    return { layer: layer, path: path, key: path.join("/") };
+}
+
+// Gather the selected shape units, bucketed per layer:
+//   [{ layer, units: [{path, key}] }]  in document order.
+// AE also reports the PARENT groups of a selected property in
+// selectedProperties, so when one unit sits inside another the deepest wins —
+// selecting nested "Group 2" means Group 2, not its parent Group 1.
+function _collectShapeUnits(comp) {
+    var props = comp.selectedProperties || [], byLayer = {}, order = [], j, i;
+    for (j = 0; j < props.length; j++) {
+        var u = _shapeUnitOf(props[j]);
+        if (!u) continue;
+        var li = 0; try { li = u.layer.index; } catch (eX) {}
+        if (!li) continue;
+        if (!byLayer[li]) { byLayer[li] = { layer: u.layer, units: [], seen: {} }; order.push(li); }
+        var rec = byLayer[li];
+        if (!rec.seen[u.key]) { rec.seen[u.key] = 1; rec.units.push({ path: u.path, key: u.key }); }
+    }
+    var out = [];
+    for (i = 0; i < order.length; i++) {
+        var r = byLayer[order[i]], kept = [], a, b;
+        for (a = 0; a < r.units.length; a++) {
+            var isAnc = false;
+            for (b = 0; b < r.units.length; b++) {
+                if (a !== b && r.units[b].key.indexOf(r.units[a].key + "/") === 0) { isAnc = true; break; }
+            }
+            if (!isAnc) kept.push(r.units[a]);
+        }
+        kept.sort(_cmpPath);
+        out.push({ layer: r.layer, units: kept });
+    }
+    return out;
+}
+function _cmpPath(x, y) {
+    var a = x.path, b = y.path, n = Math.min(a.length, b.length);
+    for (var i = 0; i < n; i++) { if (a[i] !== b[i]) return a[i] - b[i]; }
+    return a.length - b.length;
+}
+function _propAtPath(root, path) {
+    var p = root;
+    for (var i = 0; i < path.length && p; i++) { try { p = p.property(path[i]); } catch (e) { return null; } }
+    return p;
+}
+
+// A keep-plan for a set of units: unit keys are kept whole, ancestor keys are
+// descended into, and everything else is judged by _planOf.
+function _buildPlan(units) {
+    var plan = { unit: {}, anc: {} };
+    for (var i = 0; i < units.length; i++) {
+        plan.unit[units[i].key] = 1;
+        var p = units[i].path, k = "";
+        for (var d = 0; d < p.length - 1; d++) { k = k ? k + "/" + p[d] : String(p[d]); plan.anc[k] = 1; }
+    }
+    return plan;
+}
+// What to do with a child at `key`: "unit" keep whole, "anc" descend, "keep"
+// leave untouched, "drop" remove. Inside an ancestor's Contents, other paths
+// and groups are dropped (they're the content left behind) while fills,
+// strokes and path operators stay — they shape how the unit renders. Named
+// children of an ancestor group (its Transform, Blend Mode) are always kept.
+function _planOf(plan, key, child, parentIndexed) {
+    if (plan.unit[key]) return "unit";
+    if (plan.anc[key])  return "anc";
+    if (!parentIndexed) return "keep";
+    var mn = _mnOf(child);
+    if (mn === _VGROUP || mn.indexOf("ADBE Vector Shape") === 0) return "drop";
+    return "keep";
+}
+// Prune a container in place so only what `plan` keeps survives (high to low,
+// so indices stay valid while removing).
+function _pruneTo(container, prefix, plan) {
+    var indexed = _isIndexed(container);
+    for (var k = container.numProperties; k >= 1; k--) {
+        var ch = null; try { ch = container.property(k); } catch (e1) {}
+        if (!ch) continue;
+        var key = prefix ? prefix + "/" + k : String(k);
+        var what = _planOf(plan, key, ch, indexed);
+        if (what === "drop") { try { ch.remove(); } catch (e2) {} }
+        else if (what === "anc") _pruneTo(ch, key, plan);
+    }
+}
+// Remove the given units from a layer's Contents. Reverse document order, so
+// removing one never shifts the index of another still to be removed (units
+// never contain each other once collected).
+function _removeUnits(root, units) {
+    var list = units.slice(0); list.sort(_cmpPath);
+    for (var i = list.length - 1; i >= 0; i--) {
+        var p = _propAtPath(root, list[i].path);
+        if (p) { try { p.remove(); } catch (e) {} }
+    }
+}
+// Shift a 2D position property by (dx, dy), keyframes included.
+function _offsetPos(prop, dx, dy) {
+    if (!prop || (!dx && !dy)) return;
+    try {
+        if (prop.numKeys > 0) {
+            for (var k = 1; k <= prop.numKeys; k++) {
+                var v = prop.keyValue(k);
+                prop.setValueAtKey(k, [v[0] + dx, v[1] + dy].concat(v.length > 2 ? [v[2]] : []));
+            }
+        } else {
+            var c = prop.value;
+            prop.setValue([c[0] + dx, c[1] + dy].concat(c.length > 2 ? [c[2]] : []));
+        }
+    } catch (e) {}
+}
+function _groupPosProp(grp) {
+    try { return grp.property("ADBE Vector Transform Group").property("ADBE Vector Position"); }
+    catch (e) { return null; }
 }
 
 // Move a layer's anchor point to the centre of its rendered content, and shift
@@ -5154,63 +5282,74 @@ function _centerAnchorOnContent(layer, t) {
     } catch (e) { return false; }
 }
 
+// params.each (default true): every selected group gets its own new layer.
+// false: all selected groups of a layer go into ONE new layer together.
 function zae_separateShape(params) {
     try {
         var doCenter = !!(params && params.center);
+        var each = !(params && params.each === false);
         var comp = app.project ? app.project.activeItem : null;
         if (!(comp instanceof CompItem)) return _result(false, "Open a composition first.");
 
-        // The shape layer whose content is selected (selecting a group selects its layer).
-        var lays = comp.selectedLayers || [], shp = null, cnt = 0, i;
-        for (i = 0; i < lays.length; i++) {
-            var isShape = false;
-            try { isShape = !!lays[i].property("ADBE Root Vectors Group"); } catch (eS) {}
-            if (isShape) { cnt++; shp = lays[i]; }
-        }
-        if (!shp)    return _result(false, "Select shape content (a group like \"Group 1\" or \"Rectangle 1\") in one shape layer first.");
-        if (cnt > 1) return _result(false, "Select content in just ONE shape layer.");
+        var recs = _collectShapeUnits(comp), i, u;
+        if (!recs.length) return _result(false, "No shape group selected. Select a group (e.g. \"Group 1\", \"Rectangle 1\") inside a shape layer — not the layer or \"Contents\".");
 
-        var root = shp.property("ADBE Root Vectors Group");
-
-        // Collect the top-level groups the selection touches, by their index in Contents.
-        var props = comp.selectedProperties || [], idxMap = {}, idxs = [], j;
-        for (j = 0; j < props.length; j++) {
-            var top = _topLevelVectorGroup(props[j]);
-            if (!top) continue;
-            var pi = 0; try { pi = top.propertyIndex; } catch (eI) {}
-            if (pi && !idxMap[pi]) { idxMap[pi] = 1; idxs.push(pi); }
-        }
-        if (!idxs.length) return _result(false, "No shape group selected. Select a group (e.g. \"Group 1\", \"Rectangle 1\") inside the shape layer — not the layer or \"Contents\".");
-        idxs.sort(function (a, b) { return a - b; });
-        if (idxs.length >= root.numProperties) return _result(false, "That selects every group in the layer — nothing would be left behind. Deselect at least one group.");
-
-        app.beginUndoGroup("ZeusPack: Separate Shape");
-        var nu = null;
-        try {
-            // Duplicate first — the copy carries the identical layer transform, so
-            // the separated groups land in exactly the same place.
-            nu = shp.duplicate();
-            try { nu.name = String(shp.name) + " • sep"; } catch (eN) {}
-
-            // Copy: drop every top-level group that ISN'T selected (high to low).
-            var nRoot = nu.property("ADBE Root Vectors Group"), k;
-            for (k = nRoot.numProperties; k >= 1; k--) {
-                if (!idxMap[k]) nRoot.property(k).remove();
+        // A layer where every top-level item is selected would be left empty.
+        // Per-group mode keeps the last group on the source instead; together
+        // mode has nothing to split, so refuse before touching anything.
+        for (i = 0; i < recs.length; i++) {
+            recs[i].root = recs[i].layer.property(_VROOT);
+            var top = 0;
+            for (u = 0; u < recs[i].units.length; u++) { if (recs[i].units[u].path.length === 1) top++; }
+            recs[i].allTop = (top >= recs[i].root.numProperties);
+            if (recs[i].allTop && (!each || recs[i].units.length < 2)) {
+                return _result(false, "That selects everything in \"" + String(recs[i].layer.name)
+                    + "\" — nothing would be left behind. Deselect at least one group"
+                    + (each ? "." : ", or turn on One layer each."));
             }
-            // Source: drop the selected groups — they now live on the copy (high to low).
-            for (k = idxs.length - 1; k >= 0; k--) root.property(idxs[k]).remove();
+        }
 
-            // Optionally recentre the new layer's anchor on its content.
-            if (doCenter) _centerAnchorOnContent(nu, comp.time);
+        var created = [], moved = 0;
+        app.beginUndoGroup("ZeusPack: Separate Shape");
+        try {
+            for (i = 0; i < recs.length; i++) {
+                var rec = recs[i], shp = rec.layer, srcName = String(shp.name);
+                // Per-group, with everything selected: the source keeps the last
+                // group, so it never ends up empty (and layers parented to it stay).
+                var moving = (each && rec.allTop) ? rec.units.slice(0, rec.units.length - 1) : rec.units;
+                var batches = [];
+                if (each) { for (u = 0; u < moving.length; u++) batches.push([moving[u]]); }
+                else batches.push(moving);
+
+                for (var b = 0; b < batches.length; b++) {
+                    var nm = srcName + " • sep";
+                    if (each) {
+                        var g = _propAtPath(rec.root, batches[b][0].path);
+                        try { if (g) nm = srcName + " • " + String(g.name); } catch (eG) {}
+                    }
+                    // Duplicate first: the copy carries the identical layer transform,
+                    // so the separated groups land exactly where they were. Each
+                    // duplicate lands directly above the source, so doing them in
+                    // document order stacks the first group on top, like in Contents.
+                    var nu = shp.duplicate();
+                    try { nu.name = nm; } catch (eN) {}
+                    _pruneTo(nu.property(_VROOT), "", _buildPlan(batches[b]));
+                    if (doCenter) _centerAnchorOnContent(nu, comp.time);
+                    created.push(String(nu.name));
+                    moved += batches[b].length;
+                }
+                // Source: drop what moved — it now lives on the copies.
+                _removeUnits(rec.root, moving);
+                if (each && rec.allTop && doCenter) _centerAnchorOnContent(shp, comp.time);
+            }
         } finally {
             app.endUndoGroup();
         }
 
-        return _result(true,
-            "Separated " + idxs.length + " group" + (idxs.length > 1 ? "s" : "")
-            + " from \"" + String(shp.name) + "\" into \"" + String(nu.name) + "\" — position kept"
-            + (doCenter ? ", anchor centred." : "."),
-            { source: String(shp.name), created: String(nu.name), groups: idxs.length, centered: doCenter });
+        var msg = "Separated " + moved + " group" + (moved === 1 ? "" : "s");
+        msg += (created.length === 1) ? " into \"" + created[0] + "\"" : " into " + created.length + " layers";
+        msg += " — position kept" + (doCenter ? ", anchor centred." : ".");
+        return _result(true, msg, { created: created, groups: moved, centered: doCenter, each: each });
     } catch (e) {
         try { app.endUndoGroup(); } catch (e2) {}
         return _result(false, "Exception: " + e.toString());
@@ -5291,13 +5430,79 @@ function _copyGroupTree(src, dst) {
         else _copyLeaf(sp, dp);
     }
 }
-// Clone one top-level shape group into dstRoot; returns the new group (or null).
+// Clone one shape group into dstRoot; returns the new group (or null).
 function _cloneTopGroup(srcGroup, dstRoot) {
     var ng = null;
     try { ng = dstRoot.addProperty(String(srcGroup.matchName)); } catch (e) { return null; }
     try { ng.name = srcGroup.name; } catch (eN) {}
     _copyGroupTree(srcGroup, ng);
     return ng;
+}
+// Like _copyGroupTree, but only copies what `plan` keeps (see _planOf): used to
+// rebuild a nested group's parent chain as a wrapper in another layer.
+function _copyFiltered(src, dst, prefix, plan) {
+    var indexed = _isIndexed(src);
+    for (var i = 1; i <= src.numProperties; i++) {
+        var sp = null; try { sp = src.property(i); } catch (e1) {}
+        if (!sp) continue;
+        var key = prefix + "/" + i;
+        var what = _planOf(plan, key, sp, indexed);
+        if (what === "drop") continue;
+        var mn = _mnOf(sp), dp = null;
+        if (indexed) {
+            try { dp = dst.addProperty(mn); } catch (eA) { dp = null; }
+            if (dp) { try { dp.name = sp.name; } catch (eN) {} }
+        } else {
+            dp = _childByMatch(dst, mn);
+            if (!dp) { try { dp = dst.addProperty(mn); } catch (eA2) { dp = null; } }
+        }
+        if (!dp) continue;
+        if (what === "anc") _copyFiltered(sp, dp, key, plan);
+        else if (_isGroupProp(sp)) _copyGroupTree(sp, dp);
+        else _copyLeaf(sp, dp);
+    }
+}
+// Is this group's Transform a pure translation — scale 100%, rotation 0°,
+// skew 0, opacity 100%, nothing animated? Returns its offset (Position −
+// Anchor) when it is, else null.
+function _plainGroupOffset(grp) {
+    try {
+        var tg = grp.property("ADBE Vector Transform Group");
+        for (var i = 1; i <= tg.numProperties; i++) {
+            var p = tg.property(i);
+            if (p.numKeys > 0) return null;
+            if (p.expressionEnabled && p.expression) return null;
+        }
+        var s = tg.property("ADBE Vector Scale").value;
+        if (!_approxEq(s[0], 100) || !_approxEq(s[1], 100)) return null;
+        if (!_approxEq(tg.property("ADBE Vector Rotation").value, 0)) return null;
+        var sk = tg.property("ADBE Vector Skew"); if (sk && !_approxEq(sk.value, 0)) return null;
+        if (!_approxEq(tg.property("ADBE Vector Group Opacity").value, 100)) return null;
+        var pos = tg.property("ADBE Vector Position").value, anc = tg.property("ADBE Vector Anchor").value;
+        return [pos[0] - anc[0], pos[1] - anc[1]];
+    } catch (e) { return null; }
+}
+// Can a nested unit be lifted out of its parent groups flat (no wrapper)?
+// Only when every parent is a plain translation and holds no fill/stroke/
+// operator that would style it. Returns the summed parent offset, or null.
+function _flatOffset(srcRoot, path, plan) {
+    var node = srcRoot, ox = 0, oy = 0, key = "";
+    for (var d = 0; d < path.length - 1; d++) {
+        try { node = node.property(path[d]); } catch (e) { return null; }
+        if (!node) return null;
+        key = key ? key + "/" + path[d] : String(path[d]);
+        if (_mnOf(node) === _VGROUP) {
+            var o = _plainGroupOffset(node);
+            if (!o) return null;
+            ox += o[0]; oy += o[1];
+        } else if (_isIndexed(node)) {
+            for (var k = 1; k <= node.numProperties; k++) {
+                var c = null; try { c = node.property(k); } catch (eC) {}
+                if (c && _planOf(plan, key + "/" + k, c, true) === "keep") return null;
+            }
+        }
+    }
+    return [ox, oy];
 }
 
 function zae_combineShape(params) {
@@ -5314,21 +5519,13 @@ function zae_combineShape(params) {
         }
         if (!shapes.length) return _result(false, "Select shape content plus a container shape layer to combine.");
 
-        // Selected top-level groups, grouped by their owner layer index.
-        var props = comp.selectedProperties || [], byLayer = {}, j;
-        for (j = 0; j < props.length; j++) {
-            var top = _topLevelVectorGroup(props[j]);
-            if (!top) continue;
-            var lay = null; try { lay = top.parentProperty.parentProperty; } catch (eL) {}
-            if (!lay) continue;
-            var li = lay.index, pi = top.propertyIndex;
-            if (!byLayer[li]) byLayer[li] = { layer: lay, idx: [], seen: {} };
-            if (!byLayer[li].seen[pi]) { byLayer[li].seen[pi] = 1; byLayer[li].idx.push(pi); }
-        }
-        var hasGroupSel = false; for (var kk in byLayer) { if (byLayer.hasOwnProperty(kk)) hasGroupSel = true; }
+        // Selected shape units (groups, nested ones included), per owner layer.
+        var recs = _collectShapeUnits(comp), byLayer = {}, j;
+        for (j = 0; j < recs.length; j++) byLayer[recs[j].layer.index] = recs[j];
+        var hasGroupSel = recs.length > 0;
 
         // Container = the selected shape layer that has NO selected groups. Sources
-        // are described as {layer, idx[]}: the groups to move out of each.
+        // are {layer, units[]} (groups to move) or {layer, idx[], whole} (merge all).
         var container = null, sources = [];
         if (hasGroupSel) {
             var conts = [];
@@ -5337,12 +5534,9 @@ function zae_combineShape(params) {
                 return _result(false, "Select the group(s) to move in one layer, then also select exactly ONE other shape layer as the container.");
             }
             container = conts[0];
-            for (var key in byLayer) {
-                if (!byLayer.hasOwnProperty(key)) continue;
-                var rec = byLayer[key];
-                if (rec.layer.index === container.index) continue;
-                rec.idx.sort(function (a, b) { return a - b; });
-                sources.push({ layer: rec.layer, idx: rec.idx });
+            for (j = 0; j < recs.length; j++) {
+                if (recs[j].layer.index === container.index) continue;
+                sources.push({ layer: recs[j].layer, units: recs[j].units });
             }
         } else {
             // No group selection: merge whole layers into the bottom-most selected.
@@ -5360,35 +5554,79 @@ function zae_combineShape(params) {
 
         var dstRoot = container.property("ADBE Root Vectors Group");
         var xt = _xf(container);
-        var warn = [], moved = 0, layersDeleted = 0;
+        var warn = [], moved = 0, layersDeleted = 0, wrapped = 0;
 
         app.beginUndoGroup("ZeusPack: Combine Shape");
         try {
             for (var s = 0; s < sources.length; s++) {
-                var srcLayer = sources[s].layer, idx = sources[s].idx;
+                var srcLayer = sources[s].layer;
                 var xs = _xf(srcLayer);
                 // Comp offset from the source layer's origin to the container's, so a
                 // cloned group renders where it did. Exact when both share scale 100%
                 // and rotation 0°; otherwise flagged.
                 var dx = (xs.pos[0] - xs.anc[0]) - (xt.pos[0] - xt.anc[0]);
                 var dy = (xs.pos[1] - xs.anc[1]) - (xt.pos[1] - xt.anc[1]);
-                var srcRoot = srcLayer.property("ADBE Root Vectors Group"), m;
+                var srcRoot = srcLayer.property(_VROOT), m;
 
-                for (m = 0; m < idx.length; m++) {
-                    var g = null; try { g = srcRoot.property(idx[m]); } catch (eG) {}
-                    if (!g) continue;
-                    var ng = _cloneTopGroup(g, dstRoot);
-                    if (!ng) continue;
-                    moved++;
-                    try {
-                        var gp = ng.property("ADBE Vector Transform Group").property("ADBE Vector Position");
-                        var cur = gp.value; gp.setValue([cur[0] + dx, cur[1] + dy]);
-                    } catch (eP) {}
+                if (sources[s].whole) {
+                    var idx = sources[s].idx;
+                    for (m = 0; m < idx.length; m++) {
+                        var g = null; try { g = srcRoot.property(idx[m]); } catch (eG) {}
+                        if (!g) continue;
+                        var ng = _cloneTopGroup(g, dstRoot);
+                        if (!ng) continue;
+                        moved++;
+                        _offsetPos(_groupPosProp(ng), dx, dy);
+                    }
+                } else {
+                    // Group move. A unit nested in parent group(s) is lifted out flat
+                    // when its parents are plain offsets with no styling of their
+                    // own; otherwise its top-level parent comes along as a wrapper
+                    // (trimmed to just the parent chain + its fills/strokes/operators)
+                    // so it still renders exactly the same.
+                    var units = sources[s].units, plan = _buildPlan(units);
+                    var tops = [], byTop = {};
+                    for (m = 0; m < units.length; m++) {
+                        var t = units[m].path[0];
+                        if (!byTop[t]) { byTop[t] = []; tops.push(t); }
+                        byTop[t].push(units[m]);
+                    }
+                    for (var ti = 0; ti < tops.length; ti++) {
+                        var list = byTop[tops[ti]], offs = [], flat = true, q;
+                        for (q = 0; q < list.length; q++) {
+                            var o = (list[q].path.length === 1) ? [0, 0] : _flatOffset(srcRoot, list[q].path, plan);
+                            if (!o) { flat = false; break; }
+                            offs.push(o);
+                        }
+                        if (flat) {
+                            for (q = 0; q < list.length; q++) {
+                                var ug = _propAtPath(srcRoot, list[q].path);
+                                if (!ug) continue;
+                                var nu = _cloneTopGroup(ug, dstRoot);
+                                if (!nu) continue;
+                                moved++;
+                                _offsetPos(_groupPosProp(nu), dx + offs[q][0], dy + offs[q][1]);
+                            }
+                        } else {
+                            var tg = null; try { tg = srcRoot.property(tops[ti]); } catch (eT2) {}
+                            if (!tg) continue;
+                            var nw = null; try { nw = dstRoot.addProperty(_mnOf(tg)); } catch (eW) {}
+                            if (!nw) continue;
+                            try { nw.name = tg.name; } catch (eWN) {}
+                            _copyFiltered(tg, nw, String(tops[ti]), plan);
+                            _offsetPos(_groupPosProp(nw), dx, dy);
+                            moved += list.length; wrapped += list.length;
+                        }
+                    }
                 }
                 if (!_sameScaleRot(xs, xt)) warn.push(String(srcLayer.name));
 
-                // Remove the originals (high to low).
-                for (m = idx.length - 1; m >= 0; m--) { try { srcRoot.property(idx[m]).remove(); } catch (eR) {} }
+                // Remove the originals.
+                if (sources[s].whole) {
+                    for (m = sources[s].idx.length - 1; m >= 0; m--) { try { srcRoot.property(sources[s].idx[m]).remove(); } catch (eR) {} }
+                } else {
+                    _removeUnits(srcRoot, sources[s].units);
+                }
                 // Delete the source layer if nothing is left in its Contents — the
                 // whole-layer merge always empties it; a group move empties it only
                 // when every group was taken.
@@ -5404,7 +5642,8 @@ function zae_combineShape(params) {
 
         var msg = "Combined " + moved + " group" + (moved === 1 ? "" : "s")
                 + (layersDeleted ? " (" + layersDeleted + " layer" + (layersDeleted === 1 ? "" : "s") + " emptied)" : "")
-                + " into \"" + String(container.name) + "\"";
+                + " into \"" + String(container.name) + "\""
+                + (wrapped ? " (" + wrapped + " kept inside a copy of its parent group to hold its look)" : "");
         msg += warn.length ? " — position may shift for " + warn.join(", ") + " (scale/rotation not 100%/0°)."
                            : " — position kept.";
         return _result(true, msg, { container: String(container.name), groups: moved, warned: warn.length });
@@ -6069,16 +6308,26 @@ function _readPropValue(rec, prop) {
 }
 
 // ── Layer stamp ──────────────────────────────────────────────────────────────
-// Applying a Text preset drops a marker on the layer (the way Animation Composer
-// marks applied layers) so the Control panel can show the right bound controls
-// from the layer alone — no need to reselect the preset card. The marker COMMENT
-// is a clean "ZeusPack | <preset name>" for the timeline; the .zfx path is stashed
-// in the marker's hidden parameters so it stays out of the visible label.
+// Applying a preset (and grouping) drops a marker on the layer (the way Animation
+// Composer marks applied layers) so the Control panel can show the right bound
+// controls from the layer alone — no need to reselect the preset card.
+//
+// The marker COMMENT is just the plain name ("Fade Blur", "Group") — what reads
+// cleanly on the timeline. Recognition does NOT ride on the comment: the marker's
+// hidden parameters carry a `zeuspack` kind ("text" | "fx" | "group") and, for
+// presets, the .zfx path. So a user's own marker that happens to share a preset's
+// name is never mistaken for (or deleted as) ours.
+//
+// Older builds wrote prefixed comments ("ZeusPack | …", "ZeusPack FX+ | …",
+// "ZeusPack Text ▸ …"); those are still recognised so existing projects keep
+// working. If the host can't store marker parameters, the prefixed comment is
+// written instead so recognition never silently breaks.
 // Re-applying replaces the stamp rather than stacking markers.
-var _TEXT_PREFIX = "ZeusPack | ";        // Text-preset marker comment prefix
-var _FX_PREFIX   = "ZeusPack FX+ | ";    // FX+-preset marker comment prefix (flag)
-var _TEXT_STAMP  = "ZeusPack Text ▸ ";   // legacy comment prefix (path in comment)
+var _TEXT_PREFIX = "ZeusPack | ";        // legacy Text-preset comment prefix
+var _FX_PREFIX   = "ZeusPack FX+ | ";    // legacy FX+-preset comment prefix
+var _TEXT_STAMP  = "ZeusPack Text ▸ ";   // older legacy prefix (path in comment)
 var _TEXT_PARAM  = "zfxPath";            // marker-parameter key holding the path
+var _KIND_PARAM  = "zeuspack";           // marker-parameter key holding the kind
 
 // "W:\...\Down Fade.zfx" -> "Down Fade"
 function _presetNameFromPath(zfxPath) {
@@ -6089,25 +6338,41 @@ function _presetNameFromPath(zfxPath) {
     return s;
 }
 
-function _isZeusStamp(comment) {
-    return comment.indexOf(_TEXT_PREFIX) === 0
-        || comment.indexOf(_FX_PREFIX) === 0
-        || comment.indexOf(_TEXT_STAMP) === 0;
+// Read a marker's hidden parameters safely ({} when absent or unsupported).
+function _markerParams(mv) {
+    try { var p = mv.getParameters(); if (p) return p; } catch (e) {}
+    return {};
 }
 
-// Shared marker writer: clear any existing ZeusPack stamp, find a free time near
-// the in-point (never clobbering a user's own marker), and drop `comment` there
-// with the .zfx path stashed in the marker's hidden parameters. One ZeusPack
-// stamp per layer — re-applying replaces it rather than stacking.
-function _stampLayerMarker(layer, comment, zfxPath) {
+// What kind of ZeusPack marker this is — "text" | "fx" | "group" — or "" when it
+// isn't ours. Parameters first; legacy comment prefixes as the fallback.
+function _zeusMarkerKind(mv) {
+    if (!mv) return "";
+    var p = _markerParams(mv);
+    if (p[_KIND_PARAM]) return String(p[_KIND_PARAM]);
+    var c = "";
+    try { c = String(mv.comment || ""); } catch (eC) {}
+    // FX+ first: its prefix is checked separately from the plain "ZeusPack | ".
+    if (c.indexOf(_FX_PREFIX) === 0) return "fx";
+    if (c.indexOf(_TEXT_PREFIX) === 0) return (p[_TEXT_PARAM] ? "text" : "group");
+    if (c.indexOf(_TEXT_STAMP) === 0) return "text";
+    return "";
+}
+
+// Shared marker writer: clear any existing ZeusPack stamp of the SAME layer, find
+// a free time near the in-point (never clobbering a user's own marker), and drop
+// a plain-named marker there with kind + .zfx path in its hidden parameters. One
+// ZeusPack stamp per layer — re-applying replaces it rather than stacking.
+// `legacyComment` is used only if the host refuses marker parameters.
+function _stampLayerMarker(layer, comment, zfxPath, kind, legacyComment) {
     var mk = null;
     try { mk = layer.property("ADBE Marker"); } catch (e) { return false; }
     if (!mk) return false;
     try {
         for (var i = mk.numKeys; i >= 1; i--) {
-            var c = "";
-            try { c = String(mk.keyValue(i).comment || ""); } catch (eC) {}
-            if (_isZeusStamp(c)) { try { mk.removeKey(i); } catch (eR) {} }
+            var old = null;
+            try { old = mk.keyValue(i); } catch (eC) {}
+            if (_zeusMarkerKind(old)) { try { mk.removeKey(i); } catch (eR) {} }
         }
     } catch (e2) {}
     try {
@@ -6124,62 +6389,65 @@ function _stampLayerMarker(layer, comment, zfxPath) {
             t += 0.001;
         }
         var mv = new MarkerValue(String(comment));
-        if (zfxPath) {
-            try { var pobj = {}; pobj[_TEXT_PARAM] = String(zfxPath); mv.setParameters(pobj); } catch (ePar) {}
-        }
+        var pobj = {};
+        pobj[_KIND_PARAM] = String(kind || "");
+        if (zfxPath) pobj[_TEXT_PARAM] = String(zfxPath);
+        var paramsOk = false;
+        try { mv.setParameters(pobj); paramsOk = true; } catch (ePar) {}
+        // No parameter support: fall back to the prefixed comment so the stamp is
+        // still recognisable (re-apply replaces it; Control panel can read it).
+        if (!paramsOk && legacyComment) mv = new MarkerValue(String(legacyComment));
         mk.setValueAtTime(t, mv);
         return true;
     } catch (e3) { return false; }
 }
 
-// Text preset: "ZeusPack | <name>" — read back by the Control panel for auto-link.
+// Text preset: plain "<name>" — read back by the Control panel for auto-link.
 function _stampTextLayer(layer, zfxPath) {
-    return _stampLayerMarker(layer, _TEXT_PREFIX + _presetNameFromPath(zfxPath), zfxPath);
+    var nm = _presetNameFromPath(zfxPath);
+    return _stampLayerMarker(layer, nm, zfxPath, "text", _TEXT_STAMP + zfxPath);
 }
 
-// FX+ preset: "ZeusPack FX+ | <name>" — a recognition flag only (no Control
-// panel). Distinct prefix so the Control panel never mistakes it for a Text stamp.
+// FX+ preset: plain "<name>" — a recognition flag only (no Control panel). Its
+// `fx` kind keeps the Control panel from mistaking it for a Text stamp.
 function _stampFxLayer(layer, zfxPath) {
-    return _stampLayerMarker(layer, _FX_PREFIX + _presetNameFromPath(zfxPath), zfxPath);
+    var nm = _presetNameFromPath(zfxPath);
+    return _stampLayerMarker(layer, nm, zfxPath, "fx", _FX_PREFIX + nm);
 }
 
-// The FX+ flag on a layer, if any: the stored .zfx path, else the name from the
-// comment. "" when the layer carries no FX+ stamp. For future recognition.
+// The FX+ flag on a layer, if any: the stored .zfx path, else the name from a
+// legacy comment. "" when the layer carries no FX+ stamp.
 function _fxStampOf(layer) {
     var mk = null;
     try { mk = layer.property("ADBE Marker"); } catch (e) { return ""; }
     if (!mk) return "";
     var n = 0; try { n = mk.numKeys; } catch (e2) { n = 0; }
     for (var i = 1; i <= n; i++) {
-        var mv = null, c = "";
-        try { mv = mk.keyValue(i); c = String(mv.comment || ""); } catch (eC) {}
-        if (c.indexOf(_FX_PREFIX) === 0) {
-            var p = "";
-            try { var pr = mv.getParameters(); if (pr && pr[_TEXT_PARAM]) p = String(pr[_TEXT_PARAM]); } catch (eP) {}
-            return p || c.substring(_FX_PREFIX.length);
-        }
+        var mv = null;
+        try { mv = mk.keyValue(i); } catch (eC) { continue; }
+        if (_zeusMarkerKind(mv) !== "fx") continue;
+        var p = _markerParams(mv)[_TEXT_PARAM];
+        if (p) return String(p);
+        var c = ""; try { c = String(mv.comment || ""); } catch (eCm) {}
+        return (c.indexOf(_FX_PREFIX) === 0) ? c.substring(_FX_PREFIX.length) : c;
     }
     return "";
 }
 
+// The Text-preset .zfx path a layer is stamped with, or "".
 function _textStampOf(layer) {
     var mk = null;
     try { mk = layer.property("ADBE Marker"); } catch (e) { return ""; }
     if (!mk) return "";
     var n = 0; try { n = mk.numKeys; } catch (e2) { n = 0; }
     for (var i = 1; i <= n; i++) {
-        var mv = null, c = "";
-        try { mv = mk.keyValue(i); c = String(mv.comment || ""); } catch (eC) {}
-        // New format: path lives in the marker parameters.
-        if (c.indexOf(_TEXT_PREFIX) === 0) {
-            var p = "";
-            try {
-                var pr = mv.getParameters();
-                if (pr && pr[_TEXT_PARAM]) p = String(pr[_TEXT_PARAM]);
-            } catch (eP) {}
-            if (p) return p;
-        }
-        // Legacy format: path was written straight into the comment.
+        var mv = null;
+        try { mv = mk.keyValue(i); } catch (eC) { continue; }
+        if (_zeusMarkerKind(mv) !== "text") continue;
+        var p = _markerParams(mv)[_TEXT_PARAM];
+        if (p) return String(p);
+        // Oldest format: path written straight into the comment.
+        var c = ""; try { c = String(mv.comment || ""); } catch (eCm) {}
         if (c.indexOf(_TEXT_STAMP) === 0) return c.substring(_TEXT_STAMP.length);
     }
     return "";
