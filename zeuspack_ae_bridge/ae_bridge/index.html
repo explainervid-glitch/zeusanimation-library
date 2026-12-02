@@ -801,6 +801,28 @@
   .cat .catToggle.spacer { visibility:hidden; cursor:default; }
   .cat.sel .catToggle { color:#fff; opacity:.8; }
   .cat.sel .catToggle:hover { opacity:1; }
+
+  /* ── Tool strip: compact, and fits the 240px docked minimum ──────────────
+     Thinner boxes and buttons. On a narrow panel the labeled rows
+     (Parent/UnParent/Recenter, Separate/Combine) share the row and ellipsize
+     instead of pushing the last button past the edge; tooltips keep the full
+     names. */
+  .tools { padding:3px; }
+  .tgroup { margin-bottom:5px; }
+  .thead { padding:0 2px 2px; }
+  .tbtn { min-height:30px; padding:3px 2px; margin-bottom:2px; }
+  .tools.roomy .tbtn { min-height:22px; padding:2px 7px; }
+  .tools.roomy .tunit, .tools.tight .tunit { padding:2px 4px; margin-bottom:2px; }
+  .topt { width:20px; height:20px; }
+
+  @media (max-width:329px) {
+    .tools .tunit > .trow.labeled { flex:1 1 0; min-width:0; }
+    .tools .tunit .trow.labeled .tbtn { flex:1 1 0; min-width:0; padding:3px 2px; }
+    .tools .tunit .trow.labeled .tbtn span {
+      margin-left:3px; overflow:hidden; text-overflow:ellipsis;
+    }
+    .tools.roomy .tunit > .topt { margin-left:3px; }
+  }
 </style>
 </head>
 <body>

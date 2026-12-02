@@ -296,13 +296,35 @@ var _CATEGORIES_FILE = "categories.json";
 // "Cursors.aep" owns "Cursors__Hover Effects.zfx". See _walkPresets.
 var _OWNER_SEP = "__";
 
-// ExtendScript's JSON support is inconsistent across AE versions — parse when
-// it exists, otherwise fall back to eval. The file is a local, team-owned
-// manifest, not untrusted input.
+// ExtendScript's JSON support is inconsistent across AE versions — parse with
+// JSON.parse when it exists, otherwise with json2's validated eval.
+//
+// Never a bare eval. These files (.zfx presets, categories.json) live on a
+// shared drive, and eval("(" + txt + ")") runs whatever they contain as
+// ExtendScript — which can call system.callSystem. The validation below is
+// json2.js's: it reduces the text to JSON punctuation and refuses anything
+// else, so only a real JSON document ever reaches eval. Text that native
+// JSON.parse rejects is NOT retried through eval; it is simply not JSON.
 function _parseJson(txt) {
-    try { if (typeof JSON !== "undefined" && typeof JSON.parse === "function") return JSON.parse(txt); }
-    catch (e) {}
-    try { return eval("(" + txt + ")"); } catch (e2) { return null; }
+    if (txt === null || txt === undefined) return null;
+    var s = String(txt);
+    if (s.charCodeAt(0) === 0xFEFF) s = s.substring(1);      // UTF-8 BOM
+
+    if (typeof JSON !== "undefined" && typeof JSON.parse === "function") {
+        try { return JSON.parse(s); } catch (e) { return null; }
+    }
+
+    // Characters some engines mishandle inside eval'd strings (json2's `rx_dangerous`).
+    s = s.replace(/[\u0000\u00ad\u0600-\u0604\u070f\u17b4\u17b5\u200c-\u200f\u2028-\u202f\u2060-\u206f\ufeff\ufff0-\uffff]/g,
+        function (a) { return "\\u" + ("0000" + a.charCodeAt(0).toString(16)).slice(-4); });
+
+    var probe = s
+        .replace(/\\(?:["\\\/bfnrt]|u[0-9a-fA-F]{4})/g, "@")
+        .replace(/"[^"\\\n\r]*"|true|false|null|-?\d+(?:\.\d*)?(?:[eE][+\-]?\d+)?/g, "]")
+        .replace(/(?:^|:|,)(?:\s*\[)+/g, "");
+    if (!/^[\],:{}\s]*$/.test(probe)) return null;
+
+    try { return eval("(" + s + ")"); } catch (e2) { return null; }
 }
 
 // Declared categories, or null when there is no manifest (caller then falls
@@ -322,8 +344,12 @@ function _readCategories(rootFolder) {
     _categoriesCorrupt = false;
     var f = new File(rootFolder.fsName + "/" + _CATEGORIES_FILE);
     if (!f.exists) return null;
-    var txt = "";
-    try { f.open("r"); txt = f.read(); f.close(); } catch (e) { try { f.close(); } catch (e9) {} _categoriesCorrupt = true; return null; }
+    // UTF-8, matching _writeCategories. Read with the default (system code
+    // page) encoding, a name like "Animación" came back as "AnimaciÃ³n": it
+    // no longer matched its folder, so the scan hid it, and Refresh's prune
+    // then deleted it from the shared manifest as "missing".
+    var txt = _readText(f);
+    if (txt === null) { _categoriesCorrupt = true; return null; }
 
     var data = _parseJson(txt);
     if (!data) { _categoriesCorrupt = true; return null; }
@@ -396,7 +422,18 @@ function zae_presetRoots(params) {
         exists: found.length > 0
     });
 
-    return _result(true, "ok", { roots: roots, defaultId: "zeus" });
+    // Browsed folders, remembered on disk (see _readPanelSettings). Listed even
+    // while offline — a disconnected network folder shows as "(offline)" and
+    // comes back on its own, instead of vanishing from the list.
+    var settings = _readPanelSettings();
+    for (var i = 0; i < settings.customRoots.length; i++) {
+        var p = String(settings.customRoots[i]);
+        var fo = new Folder(p);
+        roots.push({ id: "custom:" + p, label: _baseName(fo) || p, path: p,
+                     exists: fo.exists, custom: true });
+    }
+
+    return _result(true, "ok", { roots: roots, defaultId: "zeus", lastDir: settings.lastDir });
 }
 
 // Create a category folder and record it in categories.json.
@@ -575,6 +612,96 @@ function zae_pickPresetFolder(params) {
         var picked = start.selectDlg("Choose a folder containing .ffx presets");
         if (!picked) return _result(false, "Cancelled.");
         return _result(true, picked.fsName, { path: picked.fsName });
+    } catch (e) {
+        return _result(false, "Exception: " + e.toString());
+    }
+}
+
+// ── Remembered library folders ───────────────────────────────────────────────
+// Browsed library folders and the last one opened, kept in a small JSON file
+// under %APPDATA%\ZeusPack rather than in the panel's localStorage.
+//
+// localStorage is NOT durable enough for this. CEP keys a panel's storage by
+// the exact host version (…\cep_cache\AEFT_26.2_<id> vs AEFT_26.3_<id>), so
+// every After Effects update silently starts the panel from empty storage — the
+// browsed folder "disappeared" on the next launch. A file the host owns
+// survives updates, and every AE version on the machine shares it.
+var _MAX_CUSTOM_ROOTS = 8;
+
+function _panelSettingsFile() {
+    var dir = new Folder(Folder.userData.fsName + "/ZeusPack");
+    if (!dir.exists) { try { dir.create(); } catch (e) {} }
+    return new File(dir.fsName + "/ae_panel_settings.json");
+}
+
+function _readPanelSettings() {
+    var f = _panelSettingsFile();
+    var d = f.exists ? _parseJson(_readText(f)) : null;
+    if (!d || typeof d !== "object") d = {};
+    if (!d.customRoots || d.customRoots.length === undefined) d.customRoots = [];
+    if (typeof d.lastDir !== "string") d.lastDir = "";
+    return d;
+}
+
+function _writePanelSettings(d) {
+    var list = [], i;
+    for (i = 0; i < d.customRoots.length; i++) {
+        list.push('    "' + _escJsonStr(d.customRoots[i]) + '"');
+    }
+    var txt = "{\n  \"lastDir\": \"" + _escJsonStr(d.lastDir || "") + "\",\n"
+            + "  \"customRoots\": [\n" + list.join(",\n") + (list.length ? "\n" : "") + "  ]\n}\n";
+    return _writeTextAtomic(_panelSettingsFile(), txt);
+}
+
+// Windows paths compare case-insensitively and with either slash.
+function _samePath(a, b) {
+    var na = String(a || "").replace(/[\\\/]+$/, "").replace(/\//g, "\\");
+    var nb = String(b || "").replace(/[\\\/]+$/, "").replace(/\//g, "\\");
+    if (String($.os).indexOf("Windows") !== -1) { na = na.toLowerCase(); nb = nb.toLowerCase(); }
+    return na === nb;
+}
+
+// The fixed roots, so a remembered folder that IS one of them is not listed twice.
+function _isBuiltInRoot(path) {
+    if (_samePath(path, _ZEUS_ROOT)) return true;
+    var found = _findUserPresetFolders();
+    return found.length > 0 && _samePath(path, found[0].path);
+}
+
+// Record a folder the user chose: it becomes the one opened next launch, and
+// (unless it is a built-in root) a permanent dropdown entry, newest first.
+function zae_rememberFolder(params) {
+    try {
+        var path = params && params.path ? String(params.path) : "";
+        if (!path) return _result(false, "No folder given.");
+        var d = _readPanelSettings();
+        d.lastDir = path;
+        if (!_isBuiltInRoot(path)) {
+            var kept = [path];
+            for (var i = 0; i < d.customRoots.length; i++) {
+                if (!_samePath(d.customRoots[i], path)) kept.push(String(d.customRoots[i]));
+            }
+            d.customRoots = kept.slice(0, _MAX_CUSTOM_ROOTS);
+        }
+        if (!_writePanelSettings(d)) return _result(false, "Could not save the panel settings.");
+        return _result(true, "ok", { lastDir: d.lastDir, customRoots: d.customRoots });
+    } catch (e) {
+        return _result(false, "Exception: " + e.toString());
+    }
+}
+
+// Drop a browsed folder from the dropdown (the folder itself is untouched).
+function zae_forgetFolder(params) {
+    try {
+        var path = params && params.path ? String(params.path) : "";
+        var d = _readPanelSettings(), kept = [];
+        for (var i = 0; i < d.customRoots.length; i++) {
+            if (!_samePath(d.customRoots[i], path)) kept.push(String(d.customRoots[i]));
+        }
+        d.customRoots = kept;
+        if (_samePath(d.lastDir, path)) d.lastDir = "";
+        if (!_writePanelSettings(d)) return _result(false, "Could not save the panel settings.");
+        return _result(true, "Removed from the list", { customRoots: kept });
     } catch (e) {
         return _result(false, "Exception: " + e.toString());
     }
@@ -1923,14 +2050,22 @@ function _runSavePresetDialog(root, target) {
 
     for (w = 0; w < watched.length; w++) _collectFfx(watched[w], 0, after);
 
-    var newest = null, newestTime = -1, isNew = false;
-    for (var k in after) {
+    // Every .ffx that appeared or changed while the modal was open. Exactly one
+    // is the normal case. More than one means something else wrote a preset
+    // at the same time — on a shared root, a teammate's save — and "newest
+    // wins" would then pack THEIR file into this .zfx and delete it as our own
+    // scaffolding. Nothing tells the two apart, so refuse rather than guess.
+    var changed = [], k;
+    for (k in after) {
         if (!after.hasOwnProperty(k)) continue;
         var existed = before.hasOwnProperty(k);
         if (existed && after[k] === before[k]) continue;
-        if (after[k] > newestTime) { newestTime = after[k]; newest = k; isNew = !existed; }
+        changed.push({ path: k, isNew: !existed });
     }
-    if (newest) return { ok: true, file: new File(newest), isNew: isNew };
+    if (changed.length > 1) return _ambiguousSave(changed);
+    if (changed.length === 1) {
+        return { ok: true, file: new File(changed[0].path), isNew: changed[0].isNew };
+    }
 
     // ── Rescue sweep ─────────────────────────────────────────────────────────
     // The dialog was pointing somewhere the watch does not cover. Rather than
@@ -1944,14 +2079,16 @@ function _runSavePresetDialog(root, target) {
     var rescue = {}, rr = _rescueRoots();
     for (w = 0; w < rr.length; w++) _collectFfx(rr[w], 0, rescue, 2);
 
-    var found = null, foundTime = -1;
+    var fresh = [];
     for (var k2 in rescue) {
         if (!rescue.hasOwnProperty(k2)) continue;
         if (rescue[k2] < t0) continue;                    // was already there
-        if (rescue[k2] > foundTime) { foundTime = rescue[k2]; found = k2; }
+        fresh.push({ path: k2, isNew: false });
     }
-    if (found) {
-        return { ok: true, file: new File(found), isNew: false, rescued: true };
+    // Same rule as above: two candidates is a guess, not a rescue.
+    if (fresh.length > 1) return _ambiguousSave(fresh);
+    if (fresh.length === 1) {
+        return { ok: true, file: new File(fresh[0].path), isNew: false, rescued: true };
     }
 
     var where = [];
@@ -1959,6 +2096,19 @@ function _runSavePresetDialog(root, target) {
     for (w = 0; w < rr.length; w++) { try { where.push(rr[w].fsName); } catch (eN2) {} }
     return { ok: false, message: "No new preset found (cancelled, or saved outside the folders "
                                + "the panel can see). Looked in: " + where.join("; ") };
+}
+
+// The refusal for a save that cannot be attributed. Lists the files so the
+// user can see which one is theirs; none of them is moved, packed or deleted.
+function _ambiguousSave(list) {
+    var names = [];
+    for (var i = 0; i < list.length && i < 4; i++) {
+        try { names.push(new File(list[i].path).fsName); } catch (e) { names.push(String(list[i].path)); }
+    }
+    if (list.length > 4) names.push("and " + (list.length - 4) + " more");
+    return { ok: false, message: list.length + " presets were written while the save dialog was open "
+        + "(someone else may be saving to the same folder), so the panel cannot tell which one is "
+        + "yours. Nothing was filed or deleted. Save again, or file it by hand: " + names.join("; ") };
 }
 
 // ── Save the selection as a .zfx ─────────────────────────────────────────────
@@ -4173,15 +4323,26 @@ function _transformProps(layer) {
 // Ease is set BEFORE the interpolation type: setTemporalEaseAtKey() forces a key
 // to Bezier, so doing it the other way round silently discards Hold and Linear
 // keys. An expression is carried across rather than baked.
-function _copyPropAnimation(src, dst) {
+//
+// `dims` (optional) truncates array values and spatial tangents to that many
+// components — for copying a 3D layer's transform onto a 2D one, where a
+// 3-component value would throw.
+function _copyPropAnimation(src, dst, dims) {
     var n = 0;
     try { n = src.numKeys; } catch (e) { n = 0; }
 
     var expr = "";
     try { expr = src.expression || ""; } catch (e2) {}
 
+    function fit(v) {
+        if (!dims || v === null || v === undefined || typeof v === "number" || v.length === undefined) return v;
+        var out = [];
+        for (var d = 0; d < dims && d < v.length; d++) out.push(v[d]);
+        return out;
+    }
+
     if (!n) {
-        try { dst.setValue(src.value); } catch (e3) {}
+        try { dst.setValue(fit(src.value)); } catch (e3) {}
         if (expr) { try { dst.expression = expr; } catch (e4) {} }
         return;
     }
@@ -4194,16 +4355,21 @@ function _copyPropAnimation(src, dst) {
 
     var i;
     for (i = 1; i <= n; i++) {
-        try { dst.setValueAtTime(src.keyTime(i), src.keyValue(i)); } catch (e6) {}
+        try { dst.setValueAtTime(src.keyTime(i), fit(src.keyValue(i))); } catch (e6) {}
     }
     var m = 0;
     try { m = dst.numKeys; } catch (e7) { m = 0; }
 
     for (i = 1; i <= n && i <= m; i++) {
-        try { dst.setTemporalEaseAtKey(i, src.keyInTemporalEase(i), src.keyOutTemporalEase(i)); } catch (e8) {}
+        var ie = null, oe = null;
+        try { ie = src.keyInTemporalEase(i); oe = src.keyOutTemporalEase(i); } catch (e8a) {}
+        // Temporal ease is one entry per dimension for non-spatial arrays
+        // (Scale), so a 3D→2D copy has to drop the Z entry too.
+        if (dims && ie && ie.length > dims) { ie = ie.slice(0, dims); oe = oe.slice(0, dims); }
+        try { if (ie && oe) dst.setTemporalEaseAtKey(i, ie, oe); } catch (e8) {}
         try { dst.setInterpolationTypeAtKey(i, src.keyInInterpolationType(i), src.keyOutInterpolationType(i)); } catch (e9) {}
         if (spatial) {
-            try { dst.setSpatialTangentsAtKey(i, src.keyInSpatialTangent(i), src.keyOutSpatialTangent(i)); } catch (eA) {}
+            try { dst.setSpatialTangentsAtKey(i, fit(src.keyInSpatialTangent(i)), fit(src.keyOutSpatialTangent(i))); } catch (eA) {}
             try { dst.setRovingAtKey(i, src.keyRoving(i)); } catch (eB) {}
             try { dst.setSpatialContinuousAtKey(i, src.keySpatialContinuous(i)); } catch (eC) {}
             try { dst.setSpatialAutoBezierAtKey(i, src.keySpatialAutoBezier(i)); } catch (eD) {}
@@ -4518,7 +4684,7 @@ function _decomposeWarnings(P, S, comp) {
     }
     if (has("ADBE Effect Parade")) w.push("effects applied TO the precomp layer");
     if (has("ADBE Mask Parade"))   w.push("masks applied TO the precomp layer");
-    if (has("ADBE Layer Styles"))  w.push("layer styles on the precomp layer");
+    if (_hasLayerStyles(P))        w.push("layer styles on the precomp layer");
 
     try { if (P.blendingMode !== BlendingMode.NORMAL) w.push("blend mode"); } catch (e1) {}
     try { if (P.trackMatteType && P.trackMatteType !== TrackMatteType.NO_TRACK_MATTE) w.push("track matte"); } catch (e2) {}
@@ -4632,12 +4798,20 @@ function zae_decompose(params) {
         var totalOut = 0, done = [], warned = {}, carriers = [], empties = [];
         var mattes = 0, matteFails = 0, baked = 0, bakeStops = {};
         var shiftedAny = 0, clippedTotal = 0;
+        var reparented = {};   // names of the precomp layers' parents, for the message
         var sources = {};   // precomp source id -> CompItem, for optional removal
         try {
             for (var n = 0; n < targets.length; n++) {
                 var P = targets[n];
                 var S = P.source;
                 var pname = String(P.name || "");
+                // The precomp layer's own parent. Everything below — the bake,
+                // the carrier, the identity case — reproduces P's LOCAL
+                // transform, i.e. P relative to this parent. So the result has
+                // to end up under the same parent, or a precomp parented to a
+                // moved/scaled null came out displaced by that null's transform.
+                var Ppar = null;
+                try { Ppar = P.parent; } catch (ePar) { Ppar = null; }
 
                 var inner = [];
                 for (i = 1; i <= S.numLayers; i++) inner.push(S.layer(i));
@@ -4801,6 +4975,21 @@ function zae_decompose(params) {
                     }
                 }
 
+                // Hang the result off P's parent. Jump, not `parent =`: the
+                // values written above are already in that parent's space (they
+                // are P's local transform composed onto the roots), so a
+                // compensating parent would cancel exactly what was just baked.
+                if (Ppar) {
+                    if (carrier) {
+                        try { carrier.setParentWithJump(Ppar); } catch (eCP) {}
+                    } else {
+                        for (i = 0; i < roots.length; i++) {
+                            try { roots[i].setParentWithJump(Ppar); } catch (eRP) {}
+                        }
+                    }
+                    reparented[String(Ppar.name || "")] = true;
+                }
+
                 if (shift) shiftedAny++;
                 clippedTotal += clipped;
 
@@ -4873,6 +5062,9 @@ function zae_decompose(params) {
                  + "; baking it into the layers would not have been exact";
         }
         if (!baked && !carriers.length) msg += ", no transform to carry";
+        var parNames = [];
+        for (var pn in reparented) if (reparented.hasOwnProperty(pn)) parNames.push(pn);
+        if (parNames.length) msg += ", kept under the precomp layer's parent (" + parNames.join(", ") + ")";
         if (empties.length) msg += "; skipped (empty): " + empties.join(", ");
 
         var wlist = [];
@@ -5259,27 +5451,163 @@ function _groupPosProp(grp) {
     catch (e) { return null; }
 }
 
+// Add `delta` to a property's value — to every keyframe when it is animated,
+// so the motion keeps its shape and just moves. Scalars take delta[0]. Returns
+// false (having changed nothing it could detect) when the property refuses.
+function _shiftValue(prop, delta) {
+    if (!prop) return false;
+    function add(v) {
+        if (typeof v === "number") return v + (Number(delta[0]) || 0);
+        var out = [];
+        for (var d = 0; d < v.length; d++) out.push(v[d] + (d < delta.length ? (Number(delta[d]) || 0) : 0));
+        return out;
+    }
+    try {
+        var n = prop.numKeys;
+        if (n > 0) {
+            for (var k = 1; k <= n; k++) prop.setValueAtKey(k, add(prop.keyValue(k)));
+        } else {
+            prop.setValue(add(prop.value));
+        }
+        return true;
+    } catch (e) { return false; }
+}
+
+function _hasExpr(p) {
+    try { return !!(p && p.expressionEnabled && p.expression); } catch (e) { return false; }
+}
+
 // Move a layer's anchor point to the centre of its rendered content, and shift
 // Position by the same amount (through the layer's scale + Z rotation) so the
 // layer doesn't move. 2D only — a 3D layer is left untouched.
+//
+// Keyframed Anchor/Position are shifted key by key, and separated Position
+// dimensions are shifted per axis. The old version set the anchor first and
+// then called setValue on Position, which THROWS on a keyframed or separated
+// Position — leaving the anchor moved and the layer visibly jumped.
+// The compensation is a constant only while Scale and Rotation are static, so
+// an animated (or expression-driven) scale/rotation, or an expression on the
+// anchor/position, is refused rather than half-applied.
 function _centerAnchorOnContent(layer, t) {
     try {
         if (layer.threeDLayer) return false;
         var r = layer.sourceRectAtTime(t, false);
         if (!r || !r.width || !r.height) return false;
         var tg = layer.property("ADBE Transform Group");
-        var A = tg.property("ADBE Anchor Point").value;
-        var P = tg.property("ADBE Position").value;
-        var S = tg.property("ADBE Scale").value;
-        var R = tg.property("ADBE Rotate Z").value;
+        var ap = tg.property("ADBE Anchor Point");
+        var pp = tg.property("ADBE Position");
+        var sp = tg.property("ADBE Scale");
+        var rp = tg.property("ADBE Rotate Z");
+        if (sp.numKeys > 0 || rp.numKeys > 0 || _hasExpr(sp) || _hasExpr(rp)) return false;
+        if (_hasExpr(ap) || _hasExpr(pp)) return false;
+
+        var sep = false;
+        try { sep = !!pp.dimensionsSeparated; } catch (eS) {}
+        var px = sep ? tg.property("ADBE Position_0") : null;
+        var py = sep ? tg.property("ADBE Position_1") : null;
+        if (sep && (_hasExpr(px) || _hasExpr(py))) return false;
+
+        var A = ap.valueAtTime(t, false);
+        var S = sp.value;
+        var R = rp.value;
         var cx = r.left + r.width / 2, cy = r.top + r.height / 2;
         var ddx = cx - A[0], ddy = cy - A[1];
         var ox = ddx * (S[0] / 100), oy = ddy * (S[1] / 100);
         var rad = R * Math.PI / 180, cs = Math.cos(rad), sn = Math.sin(rad);
-        tg.property("ADBE Anchor Point").setValue([cx, cy]);
-        tg.property("ADBE Position").setValue([P[0] + (ox * cs - oy * sn), P[1] + (ox * sn + oy * cs)]);
+        var mx = ox * cs - oy * sn, my = ox * sn + oy * cs;
+
+        // Position first; if it refuses, nothing has moved yet.
+        if (sep) {
+            if (!_shiftValue(px, [mx])) return false;
+            if (!_shiftValue(py, [my])) { _shiftValue(px, [-mx]); return false; }
+        } else if (!_shiftValue(pp, [mx, my])) {
+            return false;
+        }
+        if (!_shiftValue(ap, [ddx, ddy])) {
+            // Put Position back so the layer is exactly as it was.
+            if (sep) { _shiftValue(px, [-mx]); _shiftValue(py, [-my]); }
+            else _shiftValue(pp, [-mx, -my]);
+            return false;
+        }
         return true;
     } catch (e) { return false; }
+}
+
+// A Contents item that draws something: a group or a path. Everything else at
+// that level (Fill, Stroke, Trim Paths, Repeater, Merge Paths…) is an operator
+// that only shapes how the drawable items above it render.
+function _isDrawable(p) {
+    var mn = _mnOf(p);
+    return mn === _VGROUP || mn.indexOf("ADBE Vector Shape") === 0;
+}
+
+// Where a separated batch has to sit relative to the source layer to keep the
+// draw order it had inside Contents (index 1 draws on top).
+//   "above"  nothing that stays behind drew above it
+//   "below"  nothing that stays behind drew below it
+//   "mixed"  it sat between items that stay: one layer cannot sit in the
+//            middle of another, so it goes above and the caller says so.
+//
+// Checked at EVERY level of the unit's path, not just the top one. A nested
+// group is ordered against its siblings inside the same parent too: with
+// Group 1[In A, In B], In B drew under In A, and comparing only top-level
+// groups (both "Group 1") put it on top. A sibling counts as staying unless it
+// is itself one of the units being moved off the layer; the unit's own
+// ancestors are the wrappers it came out of and are not compared.
+// `movingKeys` = { "1/2/3": true, … } for every unit leaving the layer.
+function _sepPlacement(root, batch, movingKeys) {
+    var anyAbove = false, anyBelow = false;
+    for (var b = 0; b < batch.length; b++) {
+        var path = batch[b].path, container = root;
+        for (var lv = 0; lv < path.length && container; lv += 2) {
+            var own = path[lv], prefix = path.slice(0, lv);
+            var n = 0; try { n = container.numProperties; } catch (e) { n = 0; }
+            for (var k = 1; k <= n; k++) {
+                if (k === own) continue;
+                var sib = null; try { sib = container.property(k); } catch (e2) { continue; }
+                if (!sib || !_isDrawable(sib)) continue;
+                if (movingKeys[prefix.concat([k]).join("/")]) continue;   // leaving too
+                if (k < own) anyAbove = true; else anyBelow = true;
+            }
+            // Down into this level's group: its Contents is path[lv + 1].
+            if (lv + 1 >= path.length) break;
+            var grp = null;
+            try { grp = container.property(own); container = grp ? grp.property(path[lv + 1]) : null; }
+            catch (e3) { container = null; }
+        }
+    }
+    if (!anyAbove) return "above";
+    if (!anyBelow) return "below";
+    return "mixed";
+}
+
+// The selected group IS the whole layer (the only drawable item at its level,
+// typically "Group 1" holding every shape with a shared Fill at root). There is
+// nothing to split it FROM, so split what is inside it instead: walk down
+// through single-child groups to the first level with two or more drawable
+// items, and return those as the units, in document order. null when there is
+// no such level.
+function _drillUnits(root, unit) {
+    var path = unit.path.slice(0), g = _propAtPath(root, path), guard = 0;
+    while (g && _mnOf(g) === _VGROUP && guard++ < 16) {
+        var contents = null, ci = 0;
+        try { contents = g.property("ADBE Vectors Group"); ci = contents.propertyIndex; } catch (e) { return null; }
+        if (!contents || !ci) return null;
+        var kids = [], k;
+        for (k = 1; k <= contents.numProperties; k++) if (_isDrawable(contents.property(k))) kids.push(k);
+        if (kids.length >= 2) {
+            var units = [];
+            for (k = 0; k < kids.length; k++) {
+                var p = path.concat([ci, kids[k]]);
+                units.push({ path: p, key: p.join("/") });
+            }
+            return { units: units, name: String(g.name) };
+        }
+        if (kids.length !== 1) return null;
+        path = path.concat([ci, kids[0]]);
+        g = contents.property(kids[0]);
+    }
+    return null;
 }
 
 // params.each (default true): every selected group gets its own new layer.
@@ -5291,56 +5619,106 @@ function zae_separateShape(params) {
         var comp = app.project ? app.project.activeItem : null;
         if (!(comp instanceof CompItem)) return _result(false, "Open a composition first.");
 
-        var recs = _collectShapeUnits(comp), i, u;
+        var recs = _collectShapeUnits(comp), i, u, k;
         if (!recs.length) return _result(false, "No shape group selected. Select a group (e.g. \"Group 1\", \"Rectangle 1\") inside a shape layer — not the layer or \"Contents\".");
 
-        // A layer where every top-level item is selected would be left empty.
-        // Per-group mode keeps the last group on the source instead; together
-        // mode has nothing to split, so refuse before touching anything.
+        // "Everything selected" is judged on the DRAWABLE top-level items only.
+        // Counting operators too meant a layer with a root Trim Paths never
+        // registered as fully selected, and was left holding just the Trim.
         for (i = 0; i < recs.length; i++) {
-            recs[i].root = recs[i].layer.property(_VROOT);
-            var top = 0;
-            for (u = 0; u < recs[i].units.length; u++) { if (recs[i].units[u].path.length === 1) top++; }
-            recs[i].allTop = (top >= recs[i].root.numProperties);
-            if (recs[i].allTop && (!each || recs[i].units.length < 2)) {
-                return _result(false, "That selects everything in \"" + String(recs[i].layer.name)
-                    + "\" — nothing would be left behind. Deselect at least one group"
-                    + (each ? "." : ", or turn on One layer each."));
+            var rec0 = recs[i];
+            rec0.root = rec0.layer.property(_VROOT);
+            rec0.drawTop = [];
+            for (k = 1; k <= rec0.root.numProperties; k++) {
+                if (_isDrawable(rec0.root.property(k))) rec0.drawTop.push(k);
+            }
+            var selTop = {}, selCount = 0;
+            for (u = 0; u < rec0.units.length; u++) { if (rec0.units[u].path.length === 1) selTop[rec0.units[u].path[0]] = true; }
+            for (k = 0; k < rec0.drawTop.length; k++) if (selTop[rec0.drawTop[k]]) selCount++;
+            rec0.allTop = rec0.drawTop.length > 0 && selCount >= rec0.drawTop.length;
+            // Per-group with everything selected: the source keeps the last unit,
+            // so it never ends up empty (and layers parented to it stay).
+            rec0.keepLast = each && rec0.allTop;
+            if (rec0.allTop && (!each || rec0.units.length < 2)) {
+                // One group selected and it holds the whole layer: split its
+                // inner groups instead of refusing.
+                var drilled = (each && rec0.units.length === 1) ? _drillUnits(rec0.root, rec0.units[0]) : null;
+                if (drilled) {
+                    rec0.units = drilled.units;
+                    rec0.drilled = drilled.name;
+                    rec0.keepLast = true;
+                    continue;
+                }
+                return _result(false, "That selects everything in \"" + String(rec0.layer.name)
+                    + "\" — nothing would be left behind. "
+                    + (each ? "Select the groups INSIDE it, or deselect at least one group."
+                            : "Turn on One layer each to split its groups apart, or deselect at least one group."));
             }
         }
 
-        var created = [], moved = 0;
+        var created = [], moved = 0, centred = 0, centreTried = 0, mixed = [], drillNotes = [];
         app.beginUndoGroup("ZeusPack: Separate Shape");
         try {
             for (i = 0; i < recs.length; i++) {
                 var rec = recs[i], shp = rec.layer, srcName = String(shp.name);
-                // Per-group, with everything selected: the source keeps the last
-                // group, so it never ends up empty (and layers parented to it stay).
-                var moving = (each && rec.allTop) ? rec.units.slice(0, rec.units.length - 1) : rec.units;
+                // A locked layer still lets script edit its contents, but not
+                // rename the copy ("Locked 2" instead of "Locked • B"). Unlock for
+                // the operation; both layers are locked again afterwards.
+                var wasLocked = false;
+                try { wasLocked = !!shp.locked; if (wasLocked) shp.locked = false; } catch (eLk) {}
+
+                var moving = rec.keepLast ? rec.units.slice(0, rec.units.length - 1) : rec.units;
+                if (rec.drilled) {
+                    var lastG = _propAtPath(rec.root, rec.units[rec.units.length - 1].path), lastName = "";
+                    try { lastName = String(lastG.name); } catch (eLn) {}
+                    drillNotes.push("\"" + rec.drilled + "\" held everything in \"" + srcName
+                        + "\", so its " + rec.units.length + " groups were split; \"" + srcName
+                        + "\" keeps \"" + lastName + "\"");
+                }
+                var movingKeys = {};
+                for (u = 0; u < moving.length; u++) movingKeys[moving[u].key] = true;
+
                 var batches = [];
                 if (each) { for (u = 0; u < moving.length; u++) batches.push([moving[u]]); }
                 else batches.push(moving);
 
+                // Layers that go BELOW the source chain downwards from it, so two
+                // of them keep their Contents order too.
+                var belowAnchor = shp;
                 for (var b = 0; b < batches.length; b++) {
                     var nm = srcName + " • sep";
                     if (each) {
                         var g = _propAtPath(rec.root, batches[b][0].path);
                         try { if (g) nm = srcName + " • " + String(g.name); } catch (eG) {}
                     }
-                    // Duplicate first: the copy carries the identical layer transform,
-                    // so the separated groups land exactly where they were. Each
-                    // duplicate lands directly above the source, so doing them in
-                    // document order stacks the first group on top, like in Contents.
+                    // Duplicate first: the copy carries the identical layer
+                    // transform, so the separated groups land exactly where they
+                    // were. A duplicate lands directly above the source, so doing
+                    // them in document order stacks the first group on top.
                     var nu = shp.duplicate();
                     try { nu.name = nm; } catch (eN) {}
                     _pruneTo(nu.property(_VROOT), "", _buildPlan(batches[b]));
-                    if (doCenter) _centerAnchorOnContent(nu, comp.time);
+
+                    // Keep the draw order: a group that was drawn UNDER everything
+                    // that stays must not end up on top of it.
+                    var place = _sepPlacement(rec.root, batches[b], movingKeys);
+                    if (place === "below") {
+                        try { nu.moveAfter(belowAnchor); belowAnchor = nu; } catch (eMv) {}
+                    } else if (place === "mixed") {
+                        mixed.push(String(nu.name));
+                    }
+
+                    if (doCenter) { centreTried++; if (_centerAnchorOnContent(nu, comp.time)) centred++; }
+                    if (wasLocked) { try { nu.locked = true; } catch (eL2) {} }
                     created.push(String(nu.name));
                     moved += batches[b].length;
                 }
                 // Source: drop what moved — it now lives on the copies.
                 _removeUnits(rec.root, moving);
-                if (each && rec.allTop && doCenter) _centerAnchorOnContent(shp, comp.time);
+                if (rec.keepLast && doCenter) {
+                    centreTried++; if (_centerAnchorOnContent(shp, comp.time)) centred++;
+                }
+                if (wasLocked) { try { shp.locked = true; } catch (eL3) {} }
             }
         } finally {
             app.endUndoGroup();
@@ -5348,8 +5726,23 @@ function zae_separateShape(params) {
 
         var msg = "Separated " + moved + " group" + (moved === 1 ? "" : "s");
         msg += (created.length === 1) ? " into \"" + created[0] + "\"" : " into " + created.length + " layers";
-        msg += " — position kept" + (doCenter ? ", anchor centred." : ".");
-        return _result(true, msg, { created: created, groups: moved, centered: doCenter, each: each });
+        msg += " — position kept";
+        if (doCenter) {
+            // Say what actually happened: centring is refused when Scale or
+            // Rotation is animated or driven by an expression.
+            if (centred === centreTried) msg += ", anchor centred";
+            else msg += ", anchor centred on " + centred + " of " + centreTried
+                      + " (skipped where Scale/Rotation is animated or uses an expression)";
+        }
+        msg += ".";
+        if (drillNotes.length) msg += " " + drillNotes.join("; ") + ".";
+        if (mixed.length) {
+            msg += " " + mixed.join(", ") + (mixed.length === 1 ? " was" : " were")
+                 + " drawn between groups that stayed, so " + (mixed.length === 1 ? "it now draws" : "they now draw")
+                 + " above them (a layer can't sit in the middle of another).";
+        }
+        return _result(true, msg, { created: created, groups: moved, centered: centred,
+                                    centerTried: centreTried, each: each, mixed: mixed });
     } catch (e) {
         try { app.endUndoGroup(); } catch (e2) {}
         return _result(false, "Exception: " + e.toString());
@@ -5398,18 +5791,54 @@ function _childByMatch(grp, mn) {
     }
     return null;
 }
+// One leaf property, animation included. Goes through _copyPropAnimation so
+// keyframes keep their temporal ease, interpolation (hold/linear/bezier),
+// spatial tangents and roving — copying values alone turned every eased or
+// hold key into a default linear one. A disabled expression is copied too, and
+// stays disabled.
 function _copyLeaf(sp, dp) {
+    try { _copyPropAnimation(sp, dp); } catch (e) {}
     try {
-        if (sp.numKeys && sp.numKeys > 0) {
-            for (var k = 1; k <= sp.numKeys; k++) {
-                try { dp.setValueAtTime(sp.keyTime(k), sp.keyValue(k)); } catch (e) {}
-            }
-        } else {
-            try { dp.setValue(sp.value); } catch (e2) {}
-        }
-    } catch (e3) {}
-    try { if (sp.expressionEnabled && sp.expression) dp.expression = sp.expression; } catch (e4) {}
+        if (sp.expression) dp.expressionEnabled = !!sp.expressionEnabled;
+    } catch (e2) {}
 }
+// The child of an indexed group to copy into.
+//
+// Most indexed groups start empty (a new group's Contents), so the child is
+// simply added. A Stroke's Dashes group is different: it always holds every
+// Dash/Gap/Offset slot, but the unused ones are HIDDEN — AE refuses any write
+// to them ("the property or a parent property is hidden") until addProperty()
+// switches them on. So the slot is always added first (that is what un-hides
+// it); only for a leaf slot that already exists is the existing one used as a
+// fallback. Group children never fall back: that could copy over a sibling.
+function _slotOrAdd(dst, i, mn, isLeaf) {
+    try { var a = dst.addProperty(mn); if (a) return a; } catch (e) {}
+    if (!isLeaf) return null;
+    try { if (i <= dst.numProperties && _mnOf(dst.property(i)) === mn) return dst.property(i); } catch (e2) {}
+    try { return dst.property(mn); } catch (e3) { return null; }
+}
+
+// Is a pre-existing slot in use on the source? Hidden (unused) dash slots
+// refuse even a no-op write; keyframed ones are in use by definition. Copying
+// a hidden slot would switch it ON in the copy and change the dash pattern.
+function _slotActive(p) {
+    try { if (p.numKeys > 0) return true; } catch (e) {}
+    try { p.setValue(p.value); return true; } catch (e2) { return false; }
+}
+
+// A leaf in a NAMED group that exists in the copy but is HIDDEN — the unused
+// Dash/Gap/Offset slots of a Stroke's Dashes group (a named group, despite
+// holding numbered slots). Writing to it throws, silently dropping the value,
+// so Dash 14 came back as 10. If the source uses the slot, addProperty()
+// switches it on in the copy; if the source doesn't, it is skipped (null) so
+// the copy doesn't grow dashes the original never had.
+function _unhideSlot(dst, dp, sp, mn) {
+    if (!dp || _isGroupProp(sp) || _slotActive(dp)) return dp;
+    if (!_slotActive(sp)) return null;
+    try { dst.addProperty(mn); } catch (e) {}
+    return _childByMatch(dst, mn);
+}
+
 function _copyGroupTree(src, dst) {
     var indexed = false;
     try { indexed = (src.propertyType === PropertyType.INDEXED_GROUP); } catch (e) {}
@@ -5419,11 +5848,15 @@ function _copyGroupTree(src, dst) {
         var dp = null, mn = "";
         try { mn = String(sp.matchName); } catch (e2) {}
         if (indexed) {
-            try { dp = dst.addProperty(mn); } catch (eA) { dp = null; }
-            if (dp) { try { dp.name = sp.name; } catch (eN) {} }
+            var leaf = !_isGroupProp(sp);
+            if (leaf && !_slotActive(sp)) continue;        // an unused dash slot
+            dp = _slotOrAdd(dst, i, mn, leaf);
+            if (dp && !leaf) { try { dp.name = sp.name; } catch (eN) {} }
         } else {
             dp = _childByMatch(dst, mn);
             if (!dp) { try { dp = dst.addProperty(mn); } catch (eA2) { dp = null; } }
+            dp = _unhideSlot(dst, dp, sp, mn);
+            if (!dp) continue;
         }
         if (!dp) continue;
         if (_isGroupProp(sp)) _copyGroupTree(sp, dp);
@@ -5450,11 +5883,15 @@ function _copyFiltered(src, dst, prefix, plan) {
         if (what === "drop") continue;
         var mn = _mnOf(sp), dp = null;
         if (indexed) {
-            try { dp = dst.addProperty(mn); } catch (eA) { dp = null; }
-            if (dp) { try { dp.name = sp.name; } catch (eN) {} }
+            var leaf = !_isGroupProp(sp);
+            if (leaf && !_slotActive(sp)) continue;        // an unused dash slot
+            dp = _slotOrAdd(dst, i, mn, leaf);
+            if (dp && !leaf) { try { dp.name = sp.name; } catch (eN) {} }
         } else {
             dp = _childByMatch(dst, mn);
             if (!dp) { try { dp = dst.addProperty(mn); } catch (eA2) { dp = null; } }
+            dp = _unhideSlot(dst, dp, sp, mn);
+            if (!dp) continue;
         }
         if (!dp) continue;
         if (what === "anc") _copyFiltered(sp, dp, key, plan);
@@ -5505,11 +5942,223 @@ function _flatOffset(srcRoot, path, plan) {
     return [ox, oy];
 }
 
+// ── Combine: placement maths ──────────────────────────────────────────────────
+// A layer maps its own space to comp space by an affine map (2D: anchor,
+// scale, rotation, position — through every parent). Sampled at three points
+// rather than rebuilt from the properties, so parenting comes for free via
+// _layerPointToComp.
+function _layerAffine(layer, t) {
+    var o = _layerPointToComp(layer, [0, 0], t);
+    var x = _layerPointToComp(layer, [1, 0], t);
+    var y = _layerPointToComp(layer, [0, 1], t);
+    return { a: x[0] - o[0], b: x[1] - o[1], c: y[0] - o[0], d: y[1] - o[1], tx: o[0], ty: o[1] };
+}
+function _affApply(m, p) { return [m.a * p[0] + m.c * p[1] + m.tx, m.b * p[0] + m.d * p[1] + m.ty]; }
+function _affInvApply(m, p) {
+    var det = m.a * m.d - m.b * m.c;
+    if (Math.abs(det) < 1e-12) return null;
+    var x = p[0] - m.tx, y = p[1] - m.ty;
+    return [(m.d * x - m.c * y) / det, (-m.b * x + m.a * y) / det];
+}
+
+// Source-layer space → container-layer space, as a group transform.
+// { pure } when it is only a shift (the old fast path, no wrapper needed);
+// otherwise position/scale/rotation for a wrapper group, and { shear } when no
+// group transform can express it exactly (non-uniform scale meeting rotation).
+function _spaceToSpace(src, dst, t) {
+    var S = _layerAffine(src, t), C = _layerAffine(dst, t);
+    var q0 = _affInvApply(C, _affApply(S, [0, 0]));
+    var q1 = _affInvApply(C, _affApply(S, [1, 0]));
+    var q2 = _affInvApply(C, _affApply(S, [0, 1]));
+    if (!q0 || !q1 || !q2) return null;
+    var u = [q1[0] - q0[0], q1[1] - q0[1]], v = [q2[0] - q0[0], q2[1] - q0[1]];
+    var eps = 1e-6;
+    var pure = Math.abs(u[0] - 1) < eps && Math.abs(u[1]) < eps && Math.abs(v[0]) < eps && Math.abs(v[1] - 1) < eps;
+    var lu = Math.sqrt(u[0] * u[0] + u[1] * u[1]), lv = Math.sqrt(v[0] * v[0] + v[1] * v[1]);
+    var rot = Math.atan2(u[1], u[0]) * 180 / Math.PI;
+    var sy = (u[0] * v[1] - u[1] * v[0]) / (lu || 1);        // signed: keeps a flip
+    var shear = (lu && lv) ? Math.abs((u[0] * v[0] + u[1] * v[1]) / (lu * lv)) > 1e-4 : false;
+    return { pure: pure, pos: q0, scale: [lu * 100, sy * 100], rot: rot, shear: shear };
+}
+
+// Animated in a way that MOVES the layer: anchor, position, scale, rotation.
+// Opacity is left out on purpose — it is carried (keys and all) onto the
+// wrapper group, so an opacity fade does not make the placement approximate,
+// and flagging it produced a misleading "placement matched at the current
+// frame" note.
+function _placementAnimated(layer) {
+    var list = _transformProps(layer);
+    for (var i = 0; i < list.length; i++) {
+        if (list[i].name === "ADBE Opacity") continue;
+        var p = list[i].prop;
+        try { if (p.numKeys > 0) return true; } catch (e) {}
+        try { if (p.expression && p.expressionEnabled) return true; } catch (e2) {}
+    }
+    return false;
+}
+
+// A layer or any of its parents is 3D, or has an animated transform — cases a
+// single sampled placement cannot follow.
+function _chainFlags(layer) {
+    var f = { is3d: false, animated: false }, cur = layer, guard = 0;
+    while (cur && guard++ < 32) {
+        try { if (cur.threeDLayer) f.is3d = true; } catch (e) {}
+        if (_placementAnimated(cur)) f.animated = true;
+        var nx = null; try { nx = cur.parent; } catch (e2) {}
+        cur = nx;
+    }
+    return f;
+}
+
+// Gradient fills/strokes in a shape tree. AE does not expose a gradient's
+// colours to scripting at all (PropertyValueType.NO_VALUE: no read, no write),
+// so a rebuilt copy would silently come back with the default gradient.
+function _gradientNames(group, prefix, out) {
+    var n = 0; try { n = group.numProperties; } catch (e) { return out; }
+    for (var i = 1; i <= n; i++) {
+        var p = null; try { p = group.property(i); } catch (e2) { continue; }
+        if (!p) continue;
+        var mn = _mnOf(p);
+        if (mn === "ADBE Vector Graphic - G-Fill" || mn === "ADBE Vector Graphic - G-Stroke") {
+            if (out.length < 4) out.push(prefix || "Contents");
+            continue;
+        }
+        if (_isGroupProp(p)) {
+            var nm = ""; try { nm = String(p.name); } catch (e3) {}
+            _gradientNames(p, mn === _VGROUP ? (prefix ? prefix + " ▸ " + nm : nm) : prefix, out);
+        }
+    }
+    return out;
+}
+
+// Does the layer have a layer style actually switched on? AE keeps an "ADBE
+// Layer Styles" group on every layer (Blending Options plus each style, off),
+// so a non-empty group means nothing — counting it flagged every layer.
+function _hasLayerStyles(L) {
+    var g = null;
+    try { g = L.property("ADBE Layer Styles"); } catch (e) { return false; }
+    if (!g) return false;
+    var n = 0; try { n = g.numProperties; } catch (e2) { return false; }
+    for (var i = 1; i <= n; i++) {
+        var st = null; try { st = g.property(i); } catch (e3) { continue; }
+        if (!st || _mnOf(st) === "ADBE Blend Options Group") continue;
+        try { if (st.enabled) return true; } catch (e4) {}
+    }
+    return false;
+}
+
+// Groups in a shape tree that use a blend mode other than Normal. A group's
+// blend mode composites onto everything beneath it in the WHOLE layer, and no
+// wrapper isolates it — so moved into the container it starts blending with
+// the container's own shapes (a Multiply that had nothing under it in its old
+// layer suddenly darkens them). Script cannot reproduce the old result, so the
+// caller says so.
+function _blendGroups(grp, out) {
+    var n = 0; try { n = grp.numProperties; } catch (e) { return out; }
+    for (var i = 1; i <= n; i++) {
+        var p = null; try { p = grp.property(i); } catch (e2) { continue; }
+        if (!p || _mnOf(p) !== _VGROUP) continue;
+        try {
+            var bm = p.property("ADBE Vector Blend Mode");
+            if (bm && Number(bm.value) !== 1 && out.length < 4) out.push(String(p.name));
+        } catch (e3) {}
+        _blendGroups(p.property("ADBE Vectors Group"), out);
+    }
+    return out;
+}
+
+// What on the source LAYER (not its contents) cannot travel into a group.
+function _layerOnlyStuff(L) {
+    var w = [];
+    function has(mn) { try { var g = L.property(mn); return !!g && g.numProperties > 0; } catch (e) { return false; } }
+    if (has("ADBE Effect Parade")) w.push("effects");
+    if (has("ADBE Mask Parade")) w.push("masks");
+    if (_hasLayerStyles(L)) w.push("layer styles");
+    try { if (L.blendingMode !== BlendingMode.NORMAL) w.push("blend mode"); } catch (e1) {}
+    return w;
+}
+
+function _opacityProp(L) {
+    try { return L.property("ADBE Transform Group").property("ADBE Opacity"); } catch (e) { return null; }
+}
+function _opacityIsFull(L) {
+    var p = _opacityProp(L);
+    if (!p) return true;
+    try { if (p.numKeys > 0 || (p.expressionEnabled && p.expression)) return false; } catch (e) {}
+    try { return Math.abs(Number(p.value) - 100) < 1e-4; } catch (e2) { return true; }
+}
+
+// A transform wrapper group in `parentContents`, carrying the source layer's
+// placement (and opacity) so its contents render exactly as they did.
+function _makeWrapper(parentContents, name, map, srcLayer) {
+    var w = parentContents.addProperty(_VGROUP);
+    try { w.name = name; } catch (eN) {}
+    var tg = w.property("ADBE Vector Transform Group");
+    if (map) {
+        try { tg.property("ADBE Vector Position").setValue(map.pos); } catch (e1) {}
+        try { tg.property("ADBE Vector Scale").setValue(map.scale); } catch (e2) {}
+        try { tg.property("ADBE Vector Rotation").setValue(map.rot); } catch (e3) {}
+    }
+    // Layer opacity (animation included) becomes the group's opacity.
+    var op = _opacityProp(srcLayer);
+    if (op && !_opacityIsFull(srcLayer)) {
+        _copyPropAnimation(op, tg.property("ADBE Vector Group Opacity"));
+    }
+    return w;
+}
+
+// Root-level paint and operators (Fill, Stroke, Trim Paths, Repeater…) of a
+// source layer that act on the groups being moved. An operator acts on every
+// drawable item ABOVE it in the same group, so the ones that matter sit below
+// the topmost moved unit. Without them a group whose colour lives at root —
+// "Group 1" holding the shapes, "Fill 1" beside it — arrives invisible.
+// Indices into the root, in order.
+function _rootOpsFor(root, units) {
+    var minTop = 1e9, out = [], i;
+    for (i = 0; i < units.length; i++) if (units[i].path[0] < minTop) minTop = units[i].path[0];
+    for (i = minTop + 1; i <= root.numProperties; i++) {
+        if (!_isDrawable(root.property(i))) out.push(i);
+    }
+    return out;
+}
+
+// Can these root items move INSIDE each moved group and still render the same?
+//   Fill   — always: it has no geometry of its own.
+//   Stroke — only when the group it lands in is unscaled and unskewed; inside
+//            a scaled group the stroke width would scale with it.
+//   Trim Paths, Repeater, Merge Paths and other geometry operators — no: they
+//            work in their group's coordinate space (pivot, offsets, path order),
+//            which is not the root's, so those keep a wrapper.
+function _opsInlineSafe(root, ops, units) {
+    var hasStroke = false, i;
+    for (i = 0; i < ops.length; i++) {
+        var mn = _mnOf(root.property(ops[i]));
+        if (mn === "ADBE Vector Graphic - Stroke") hasStroke = true;
+        else if (mn !== "ADBE Vector Graphic - Fill") return false;
+    }
+    if (!hasStroke) return true;
+    // Both the unit and the top-level group it may be copied inside of.
+    for (i = 0; i < units.length; i++) {
+        var chk = [units[i].path, [units[i].path[0]]];
+        for (var c = 0; c < chk.length; c++) {
+            var g = _propAtPath(root, chk[c]);
+            try {
+                var tg = g.property("ADBE Vector Transform Group");
+                var sc = tg.property("ADBE Vector Scale"), sk = tg.property("ADBE Vector Skew");
+                if (sc.numKeys > 0 || Math.abs(sc.value[0] - 100) > 1e-4 || Math.abs(sc.value[1] - 100) > 1e-4) return false;
+                if (sk && (sk.numKeys > 0 || Math.abs(sk.value) > 1e-4)) return false;
+            } catch (e) { return false; }
+        }
+    }
+    return true;
+}
+
 function zae_combineShape(params) {
     try {
         var doCenter = !!(params && params.center);
         var comp = app.project ? app.project.activeItem : null;
         if (!(comp instanceof CompItem)) return _result(false, "Open a composition first.");
+        var t = comp.time;
 
         var sel = comp.selectedLayers || [], shapes = [], i;
         for (i = 0; i < sel.length; i++) {
@@ -5524,8 +6173,8 @@ function zae_combineShape(params) {
         for (j = 0; j < recs.length; j++) byLayer[recs[j].layer.index] = recs[j];
         var hasGroupSel = recs.length > 0;
 
-        // Container = the selected shape layer that has NO selected groups. Sources
-        // are {layer, units[]} (groups to move) or {layer, idx[], whole} (merge all).
+        // Container = the selected shape layer that has NO selected groups.
+        // Sources are {layer, units[]} (groups to move) or {layer, whole:true}.
         var container = null, sources = [];
         if (hasGroupSel) {
             var conts = [];
@@ -5545,108 +6194,276 @@ function zae_combineShape(params) {
             for (i = 1; i < shapes.length; i++) { if (shapes[i].index > container.index) container = shapes[i]; }
             for (i = 0; i < shapes.length; i++) {
                 if (shapes[i].index === container.index) continue;
-                var sroot = shapes[i].property("ADBE Root Vectors Group"), all = [], q;
-                for (q = 1; q <= sroot.numProperties; q++) all.push(q);
-                sources.push({ layer: shapes[i], idx: all, whole: true });
+                sources.push({ layer: shapes[i], whole: true });
             }
         }
         if (!sources.length) return _result(false, "Nothing to combine — select groups in one layer plus a separate container layer.");
+        // Top of the timeline first: the order their content stacks in.
+        sources.sort(function (a, b) { return a.layer.index - b.layer.index; });
 
-        var dstRoot = container.property("ADBE Root Vectors Group");
-        var xt = _xf(container);
-        var warn = [], moved = 0, layersDeleted = 0, wrapped = 0;
+        // ── Refuse what cannot be copied, before touching anything ──
+        var grads = [], s, m;
+        for (s = 0; s < sources.length; s++) {
+            var sroot0 = sources[s].layer.property(_VROOT), found = [];
+            if (sources[s].whole) _gradientNames(sroot0, "", found);
+            else {
+                for (m = 0; m < sources[s].units.length; m++) {
+                    var ug0 = _propAtPath(sroot0, sources[s].units[m].path), hit = [];
+                    if (ug0) _gradientNames(ug0, "", hit);
+                    if (hit.length) found.push(String(ug0.name));
+                }
+                // The root paint that travels with the groups (see _rootOpsFor).
+                var ops0 = _rootOpsFor(sroot0, sources[s].units);
+                for (m = 0; m < ops0.length; m++) {
+                    var omn = _mnOf(sroot0.property(ops0[m]));
+                    if (omn === "ADBE Vector Graphic - G-Fill" || omn === "ADBE Vector Graphic - G-Stroke") {
+                        found.push(String(sroot0.property(ops0[m]).name) + " at root");
+                    }
+                }
+            }
+            if (found.length) grads.push("\"" + String(sources[s].layer.name) + "\" (" + found.join(", ") + ")");
+        }
+        if (grads.length) {
+            return _result(false, "Can't combine " + grads.join("; ") + ": gradient fills/strokes "
+                + "can't be copied by script — After Effects doesn't expose gradient colours, so they "
+                + "would come back as the default gradient. Nothing was changed. Copy those groups by "
+                + "hand (Ctrl+C on the group, Ctrl+V on the container's Contents).");
+        }
+
+        var dstRoot = container.property(_VROOT);
+        var contFlags = _chainFlags(container);
+        var warn = [], moved = 0, layersDeleted = 0, wrapped = 0, kept = 0;
+        var contLocked = false;
+        // Items created for sources ABOVE the container, by index, in creation
+        // order: they move to the top of Contents afterwards so they keep
+        // drawing over the container's own shapes.
+        var toTop = [];
+        // Record the newest item in the container's root (just appended) for the
+        // move-to-top pass when its source layer sat above the container.
+        var toTopRecord = function (isAbove) {
+            if (isAbove) toTop.push(dstRoot.numProperties);
+        };
+
+        // Does the container have root-level operators (Trim, Repeater, Fill…)?
+        // Those also act on anything inserted above them.
+        // A plain Fill is left out: the moved shapes arrive with their own paint
+        // drawn on top of it, so it doesn't change how they look. A Stroke, Trim
+        // Paths, Repeater and the like visibly would.
+        var contOps = [];
+        for (i = 1; i <= dstRoot.numProperties; i++) {
+            var cop = dstRoot.property(i);
+            if (_isDrawable(cop) || _mnOf(cop) === "ADBE Vector Graphic - Fill") continue;
+            contOps.push(String(cop.name));
+        }
+        var anyAbove = false;
 
         app.beginUndoGroup("ZeusPack: Combine Shape");
         try {
-            for (var s = 0; s < sources.length; s++) {
-                var srcLayer = sources[s].layer;
-                var xs = _xf(srcLayer);
-                // Comp offset from the source layer's origin to the container's, so a
-                // cloned group renders where it did. Exact when both share scale 100%
-                // and rotation 0°; otherwise flagged.
-                var dx = (xs.pos[0] - xs.anc[0]) - (xt.pos[0] - xt.anc[0]);
-                var dy = (xs.pos[1] - xs.anc[1]) - (xt.pos[1] - xt.anc[1]);
-                var srcRoot = srcLayer.property(_VROOT), m;
+            try { contLocked = !!container.locked; if (contLocked) container.locked = false; } catch (eLk) {}
+
+            for (s = 0; s < sources.length; s++) {
+                var srcLayer = sources[s].layer, srcName = String(srcLayer.name);
+                var srcRoot = srcLayer.property(_VROOT);
+                var above = srcLayer.index < container.index;
+                if (above) anyAbove = true;
+
+                var map = _spaceToSpace(srcLayer, container, t);
+                if (!map) { warn.push(srcName + ": could not work out its placement (zero scale?), skipped"); continue; }
+                var flags = _chainFlags(srcLayer);
+                if (flags.is3d || contFlags.is3d) warn.push(srcName + ": 3D layer, placement matched in 2D only");
+                if (flags.animated || contFlags.animated) warn.push(srcName + ": animated layer transform, placement matched at the current frame");
+                if (map.shear) warn.push(srcName + ": non-uniform scale with rotation can't be matched exactly");
+                var lost = _layerOnlyStuff(srcLayer);
+                if (lost.length) warn.push(srcName + ": its " + lost.join(", ") + " can't move into a group");
+
+                // Group blend modes in what is moving (the whole layer, or just
+                // the selected groups and their insides).
+                var blends = [];
+                if (sources[s].whole) _blendGroups(srcRoot, blends);
+                else {
+                    for (var bu = 0; bu < sources[s].units.length; bu++) {
+                        var bug = _propAtPath(srcRoot, sources[s].units[bu].path);
+                        if (!bug) continue;
+                        try { var bmu = bug.property("ADBE Vector Blend Mode");
+                              if (bmu && Number(bmu.value) !== 1) blends.push(String(bug.name)); } catch (eBm) {}
+                        _blendGroups(bug.property("ADBE Vectors Group"), blends);
+                    }
+                }
+                if (blends.length) {
+                    warn.push(srcName + ": " + blends.join(", ") + (blends.length === 1 ? " uses" : " use")
+                              + " a group blend mode, which inside the container blends with the container's "
+                              + "shapes too, so it may look different");
+                }
+
+                var fullOpacity = _opacityIsFull(srcLayer);
+                // A wrapper carries anything a plain shift can't: scale/rotation
+                // differences and the layer's opacity.
+                var needWrap = !map.pure || !fullOpacity;
+                var createdHere = 0;
 
                 if (sources[s].whole) {
-                    var idx = sources[s].idx;
-                    for (m = 0; m < idx.length; m++) {
-                        var g = null; try { g = srcRoot.property(idx[m]); } catch (eG) {}
-                        if (!g) continue;
-                        var ng = _cloneTopGroup(g, dstRoot);
-                        if (!ng) continue;
-                        moved++;
-                        _offsetPos(_groupPosProp(ng), dx, dy);
+                    // The whole layer becomes ONE group named after it. Its root
+                    // operators (Trim Paths, Repeater, Fill…) stay scoped to its own
+                    // shapes instead of leaking onto the container's.
+                    var w = _makeWrapper(dstRoot, srcName, map, srcLayer);
+                    var wc = w.property("ADBE Vectors Group");
+                    var ok = [], failed = 0;
+                    for (m = 1; m <= srcRoot.numProperties; m++) {
+                        var gch = srcRoot.property(m);
+                        var cl = null;
+                        try { cl = _cloneTopGroup(gch, wc); } catch (eCl) { cl = null; }
+                        // Count shapes only: the root Trim Paths or Stroke that
+                        // travel along are not "groups" ("Combined 3 groups" for
+                        // one group plus its Trim and Stroke).
+                        if (cl) { ok.push(m); if (_isDrawable(gch)) moved++; } else failed++;
                     }
-                } else {
-                    // Group move. A unit nested in parent group(s) is lifted out flat
-                    // when its parents are plain offsets with no styling of their
-                    // own; otherwise its top-level parent comes along as a wrapper
-                    // (trimmed to just the parent chain + its fills/strokes/operators)
-                    // so it still renders exactly the same.
-                    var units = sources[s].units, plan = _buildPlan(units);
-                    var tops = [], byTop = {};
-                    for (m = 0; m < units.length; m++) {
-                        var t = units[m].path[0];
-                        if (!byTop[t]) { byTop[t] = []; tops.push(t); }
-                        byTop[t].push(units[m]);
+                    toTopRecord(above);
+                    createdHere++;
+                    // Only what was actually copied is removed. A failed copy keeps
+                    // its original, and the layer with it.
+                    for (m = ok.length - 1; m >= 0; m--) { try { srcRoot.property(ok[m]).remove(); } catch (eR) {} }
+                    if (failed) {
+                        kept += failed;
+                        warn.push(srcName + ": " + failed + " item(s) could not be copied and were left on it");
+                    } else {
+                        try { if (srcLayer.locked) srcLayer.locked = false; } catch (eUl) {}
+                        try { srcLayer.remove(); layersDeleted++; } catch (eD) {}
                     }
-                    for (var ti = 0; ti < tops.length; ti++) {
-                        var list = byTop[tops[ti]], offs = [], flat = true, q;
+                    continue;
+                }
+
+                // ── Group mode ──
+                var units = sources[s].units, plan = _buildPlan(units);
+                // Root paint/operators acting on these groups travel with them, in
+                // a wrapper so they keep acting on these groups only — never on
+                // the container's own shapes.
+                var rootOps = _rootOpsFor(srcRoot, units);
+                // Prefer putting that paint INSIDE each moved group, so it arrives
+                // as just "Group 2" rather than wrapped in a "Shape 2" group. Only
+                // when that renders identically (see _opsInlineSafe) and nothing
+                // else needs a wrapper; otherwise the wrapper carries them.
+                var inlineOps = rootOps.length > 0 && !needWrap
+                                && _opsInlineSafe(srcRoot, rootOps, units);
+                if (rootOps.length && !inlineOps) needWrap = true;
+                var injectOps = function (grp) {
+                    if (!inlineOps || !grp) return;
+                    var gc = null;
+                    try { gc = grp.property("ADBE Vectors Group"); } catch (eGc) { return; }
+                    for (var oi = 0; oi < rootOps.length; oi++) {
+                        try { _cloneTopGroup(srcRoot.property(rootOps[oi]), gc); } catch (eIo) {}
+                    }
+                };
+                var dst = dstRoot;
+                if (needWrap) {
+                    var ww = _makeWrapper(dstRoot, srcName, map, srcLayer);
+                    dst = ww.property("ADBE Vectors Group");
+                    toTopRecord(above);
+                    createdHere++;
+                }
+                var done = [];               // units actually copied
+                var tops = [], byTop = {};
+                for (m = 0; m < units.length; m++) {
+                    var tp = units[m].path[0];
+                    if (!byTop[tp]) { byTop[tp] = []; tops.push(tp); }
+                    byTop[tp].push(units[m]);
+                }
+                for (var ti = 0; ti < tops.length; ti++) {
+                    var list = byTop[tops[ti]], offs = [], flat = true, q;
+                    for (q = 0; q < list.length; q++) {
+                        var o = (list[q].path.length === 1) ? [0, 0] : _flatOffset(srcRoot, list[q].path, plan);
+                        if (!o) { flat = false; break; }
+                        offs.push(o);
+                    }
+                    // Inside a wrapper the wrapper carries the placement; at the
+                    // container's root a pure shift is applied to each group.
+                    var shift = needWrap ? [0, 0] : map.pos;
+                    if (flat) {
                         for (q = 0; q < list.length; q++) {
-                            var o = (list[q].path.length === 1) ? [0, 0] : _flatOffset(srcRoot, list[q].path, plan);
-                            if (!o) { flat = false; break; }
-                            offs.push(o);
+                            var ug = _propAtPath(srcRoot, list[q].path);
+                            if (!ug) continue;
+                            var nu = _cloneTopGroup(ug, dst);
+                            if (!nu) continue;
+                            _offsetPos(_groupPosProp(nu), shift[0] + offs[q][0], shift[1] + offs[q][1]);
+                            injectOps(nu);
+                            if (!needWrap) { toTopRecord(above); createdHere++; }
+                            done.push(list[q]); moved++;
                         }
-                        if (flat) {
-                            for (q = 0; q < list.length; q++) {
-                                var ug = _propAtPath(srcRoot, list[q].path);
-                                if (!ug) continue;
-                                var nu = _cloneTopGroup(ug, dstRoot);
-                                if (!nu) continue;
-                                moved++;
-                                _offsetPos(_groupPosProp(nu), dx + offs[q][0], dy + offs[q][1]);
-                            }
-                        } else {
-                            var tg = null; try { tg = srcRoot.property(tops[ti]); } catch (eT2) {}
-                            if (!tg) continue;
-                            var nw = null; try { nw = dstRoot.addProperty(_mnOf(tg)); } catch (eW) {}
-                            if (!nw) continue;
-                            try { nw.name = tg.name; } catch (eWN) {}
-                            _copyFiltered(tg, nw, String(tops[ti]), plan);
-                            _offsetPos(_groupPosProp(nw), dx, dy);
-                            moved += list.length; wrapped += list.length;
-                        }
+                    } else {
+                        var tg = null; try { tg = srcRoot.property(tops[ti]); } catch (eT2) {}
+                        if (!tg) continue;
+                        var nw = null; try { nw = dst.addProperty(_mnOf(tg)); } catch (eW) {}
+                        if (!nw) continue;
+                        try { nw.name = tg.name; } catch (eWN) {}
+                        _copyFiltered(tg, nw, String(tops[ti]), plan);
+                        _offsetPos(_groupPosProp(nw), shift[0], shift[1]);
+                        injectOps(nw);
+                        if (!needWrap) { toTopRecord(above); createdHere++; }
+                        for (q = 0; q < list.length; q++) done.push(list[q]);
+                        moved += list.length; wrapped += list.length;
                     }
                 }
-                if (!_sameScaleRot(xs, xt)) warn.push(String(srcLayer.name));
-
-                // Remove the originals.
-                if (sources[s].whole) {
-                    for (m = sources[s].idx.length - 1; m >= 0; m--) { try { srcRoot.property(sources[s].idx[m]).remove(); } catch (eR) {} }
-                } else {
-                    _removeUnits(srcRoot, sources[s].units);
+                // After the groups, in their original order: an operator only acts
+                // on what sits above it. The originals stay on the source, where
+                // they still shape whatever is left there.
+                if (!inlineOps) {
+                    for (m = 0; m < rootOps.length; m++) {
+                        try { _cloneTopGroup(srcRoot.property(rootOps[m]), dst); } catch (eOp) {}
+                    }
                 }
-                // Delete the source layer if nothing is left in its Contents — the
-                // whole-layer merge always empties it; a group move empties it only
-                // when every group was taken.
-                var emptyNow = false; try { emptyNow = (srcRoot.numProperties === 0); } catch (eN2) {}
-                if (sources[s].whole || emptyNow) { try { srcLayer.remove(); layersDeleted++; } catch (eD) {} }
+                if (done.length < units.length) {
+                    kept += units.length - done.length;
+                    warn.push(srcName + ": " + (units.length - done.length) + " group(s) could not be copied and were left on it");
+                }
+                // Remove only what was copied.
+                _removeUnits(srcRoot, done);
+                // "Empty" = nothing left that draws. A root Fill or Trim with no
+                // shapes above it renders nothing, and keeping the layer for it
+                // just leaves an invisible layer behind.
+                var emptyNow = true;
+                try {
+                    for (m = 1; m <= srcRoot.numProperties; m++) {
+                        if (_isDrawable(srcRoot.property(m))) { emptyNow = false; break; }
+                    }
+                } catch (eN2) { emptyNow = false; }
+                if (emptyNow) {
+                    try { if (srcLayer.locked) srcLayer.locked = false; } catch (eUl2) {}
+                    try { srcLayer.remove(); layersDeleted++; } catch (eD2) {}
+                }
             }
+
+            // Stacking: content from layers ABOVE the container moves to the top
+            // of its Contents (index 1 draws first/on top), in timeline order.
+            // Done by index, last, because moveTo invalidates sibling references.
+            // Everything else was appended at the bottom, which is already right
+            // for layers that sat below the container.
+            for (i = 0; i < toTop.length; i++) {
+                try { dstRoot.property(toTop[i]).moveTo(i + 1); } catch (eMt) {}
+            }
+
             // Optionally recentre the container's anchor on its (now larger) content.
-            if (doCenter) _centerAnchorOnContent(container, comp.time);
+            var centred = true;
+            if (doCenter) centred = _centerAnchorOnContent(container, t);
+            if (doCenter && !centred) warn.push("Center Anchor skipped (the container's Scale/Rotation is animated or uses an expression)");
+            if (contLocked) { try { container.locked = true; } catch (eRl) {} }
             try { _deselectAll(comp); container.selected = true; } catch (eT) {}
         } finally {
             app.endUndoGroup();
         }
 
+        if (anyAbove && contOps.length) {
+            warn.push("the container's own " + contOps.join(", ") + " also act" + (contOps.length === 1 ? "s" : "")
+                      + " on the shapes placed above them");
+        }
+        if (!_opacityIsFull(container)) warn.push("the container's opacity now also applies to the combined shapes");
+
         var msg = "Combined " + moved + " group" + (moved === 1 ? "" : "s")
                 + (layersDeleted ? " (" + layersDeleted + " layer" + (layersDeleted === 1 ? "" : "s") + " emptied)" : "")
                 + " into \"" + String(container.name) + "\""
-                + (wrapped ? " (" + wrapped + " kept inside a copy of its parent group to hold its look)" : "");
-        msg += warn.length ? " — position may shift for " + warn.join(", ") + " (scale/rotation not 100%/0°)."
-                           : " — position kept.";
-        return _result(true, msg, { container: String(container.name), groups: moved, warned: warn.length });
+                + (wrapped ? " (" + wrapped + " kept inside a copy of its parent group to hold its look)" : "")
+                + " — position, stacking and keyframe easing kept.";
+        if (warn.length) msg += " Note: " + warn.join("; ") + ".";
+        return _result(true, msg, { container: String(container.name), groups: moved,
+                                    kept: kept, warnings: warn });
     } catch (e) {
         try { app.endUndoGroup(); } catch (e2) {}
         return _result(false, "Exception: " + e.toString());
@@ -5726,17 +6543,39 @@ function zae_explodeText(params) {
 
         var total = 0, ti;
         for (ti = 0; ti < targets.length; ti++) {
-            total += piecesOf(_sourceTextProp(targets[ti]).value.text).length;
+            var tdoc = _sourceTextProp(targets[ti]).value;
+            // Paragraph (box) text wraps on its own: those line breaks are not
+            // "\n" in the string, and the box, not the baseline, is the origin.
+            // The measuring below assumes point text, so a box layer would come
+            // out with every soft-wrapped word piled onto the first line.
+            var isBox = false;
+            try { isBox = !!tdoc.boxText; } catch (eBx) {}
+            if (isBox) {
+                return _result(false, "\"" + String(targets[ti].name) + "\" is paragraph (box) text. "
+                    + "Convert it to point text first (right-click the layer ▸ Convert to Point Text), then explode.");
+            }
+            total += piecesOf(tdoc.text).length;
         }
         if (!total) return _result(false, "Nothing to explode — the text layer is empty.");
         if (total > 500) return _result(false, "That would make " + total + " layers. Pick a coarser mode (Word/Lines) or a shorter layer (max 500).");
 
-        var made = 0;
+        var made = 0, animatedSrc = 0, centerSkipped = 0, parentedSrc = 0, textKeyed = 0;
         app.beginUndoGroup("ZeusPack: Explode Text (" + mode + ")");
         try {
             for (ti = 0; ti < targets.length; ti++) {
                 var src = targets[ti];
                 var srcTG = src.property("ADBE Transform Group");
+                // A parented source holds its Position in the PARENT's space, so
+                // the pieces must sit under the same parent to land in place.
+                var srcPar = null;
+                try { srcPar = src.parent; } catch (ePr) { srcPar = null; }
+                if (srcPar) parentedSrc++;
+                // An animated source transform is copied onto every piece instead
+                // of snapshotting the current frame (which froze the animation).
+                var srcAnimated = _transformAnimated(src);
+                if (srcAnimated) animatedSrc++;
+                var srcSep = false;
+                try { srcSep = !!srcTG.property("ADBE Position").dimensionsSeparated; } catch (eSp) {}
                 var srcAnchor = srcTG.property("ADBE Anchor Point").value;
                 var srcPos   = srcTG.property("ADBE Position").value;
                 var srcScale = srcTG.property("ADBE Scale").value;
@@ -5744,6 +6583,7 @@ function zae_explodeText(params) {
                 var srcOpac  = srcTG.property("ADBE Opacity").value;
 
                 var stProp = _sourceTextProp(src);
+                try { if (stProp.numKeys > 0) textKeyed++; } catch (eTk) {}
                 // AE stores text line breaks as CR (\r), sometimes CRLF. Normalise to
                 // \n so the newline math below (lineIndex, lineStart, lineEnd) works —
                 // otherwise every piece reads as line 0 and lands on the first line.
@@ -5793,17 +6633,41 @@ function zae_explodeText(params) {
                     var doc = stProp.value; doc.text = s;  // then adopt source style
                     _sourceTextProp(nl).setValue(doc);
                     nl.threeDLayer = false;
+                    // Start time FIRST: moving a layer's start slides its keyframes
+                    // with it, so doing this after the animation copy below would
+                    // offset every copied key by the source's start time.
+                    try { nl.startTime = src.startTime; } catch (eSt) {}
                     // The piece layer is 2D, so feed 2-component transforms even when
                     // the source was 3D (a 3-comp value would throw on setValue).
                     var tg = nl.property("ADBE Transform Group");
-                    tg.property("ADBE Scale").setValue([srcScale[0], srcScale[1]]);
-                    tg.property("ADBE Rotate Z").setValue(srcRot);
-                    tg.property("ADBE Opacity").setValue(srcOpac);
 
                     // Placement anchor that keeps the piece where it was in the source.
                     var oldAx = srcAnchor[0] - dx, oldAy = srcAnchor[1] - dy;
 
-                    if (doCenter) {
+                    if (srcAnimated) {
+                        // The piece IS the source's transform with its anchor
+                        // moved by a constant layer-space offset, so copying every
+                        // transform channel (keys, easing, expressions) and then
+                        // shifting the anchor keeps it exact at every frame.
+                        // Centring the anchor would need a per-frame correction
+                        // through the animated scale/rotation, so it is skipped.
+                        var chans = ["ADBE Anchor Point", "ADBE Scale", "ADBE Rotate Z", "ADBE Opacity"];
+                        for (var ch = 0; ch < chans.length; ch++) {
+                            _copyPropAnimation(srcTG.property(chans[ch]), tg.property(chans[ch]), 2);
+                        }
+                        if (srcSep) {
+                            try { tg.property("ADBE Position").dimensionsSeparated = true; } catch (eDs) {}
+                            _copyPropAnimation(srcTG.property("ADBE Position_0"), tg.property("ADBE Position_0"));
+                            _copyPropAnimation(srcTG.property("ADBE Position_1"), tg.property("ADBE Position_1"));
+                        } else {
+                            _copyPropAnimation(srcTG.property("ADBE Position"), tg.property("ADBE Position"), 2);
+                        }
+                        _shiftValue(tg.property("ADBE Anchor Point"), [-dx, -dy]);
+                        if (doCenter) centerSkipped++;
+                    } else if (doCenter) {
+                        tg.property("ADBE Scale").setValue([srcScale[0], srcScale[1]]);
+                        tg.property("ADBE Rotate Z").setValue(srcRot);
+                        tg.property("ADBE Opacity").setValue(srcOpac);
                         // Recentre the anchor on the glyph box so scaling/rotating this
                         // piece pivots on its own centre. Moving the anchor shifts the
                         // render, so Position is compensated by the same offset — run
@@ -5818,10 +6682,19 @@ function zae_explodeText(params) {
                         tg.property("ADBE Position").setValue([srcPos[0] + (ox * cs - oy * sn),
                                                                srcPos[1] + (ox * sn + oy * cs)]);
                     } else {
+                        tg.property("ADBE Scale").setValue([srcScale[0], srcScale[1]]);
+                        tg.property("ADBE Rotate Z").setValue(srcRot);
+                        tg.property("ADBE Opacity").setValue(srcOpac);
                         tg.property("ADBE Anchor Point").setValue([oldAx, oldAy]);
                         tg.property("ADBE Position").setValue([srcPos[0], srcPos[1]]);
                     }
-                    try { nl.startTime = src.startTime; } catch (eSt) {}
+                    // Jump, not `parent =`: the values above are already in the
+                    // parent's space, so compensation would undo them.
+                    if (srcPar) { try { nl.setParentWithJump(srcPar); } catch (ePj) {} }
+                    // Match the source's trim, not just its start. Out before in,
+                    // so the two never cross mid-write.
+                    try { nl.outPoint = src.outPoint; } catch (eOp) {}
+                    try { nl.inPoint  = src.inPoint;  } catch (eIp) {}
                     try { nl.name = s.replace(/\s+/g, " "); } catch (eNm) {}
                     // Stacking. Normal: every piece goes just above the source, so
                     // the first piece ends on top. Reverse: each piece goes above the
@@ -5838,10 +6711,16 @@ function zae_explodeText(params) {
             app.endUndoGroup();
         }
 
+        var note = "";
+        if (parentedSrc) note += " Pieces keep the source's parent.";
+        if (animatedSrc) note += " The source's transform animation was copied onto every piece.";
+        if (centerSkipped) note += " Center Anchor was skipped for animated layers (it can't stay exact while scale/rotation animate).";
+        if (textKeyed) note += " Source Text keyframes were not carried; pieces use the text at the current time.";
         return _result(true,
             "Exploded into " + made + " text layer" + (made === 1 ? "" : "s") + " by " + mode
-            + ". The original layer was hidden — positions kept.",
-            { mode: mode, layers: made });
+            + ". The original layer was hidden — positions kept." + note,
+            { mode: mode, layers: made, parented: parentedSrc, animated: animatedSrc,
+              centerSkipped: centerSkipped });
     } catch (e) {
         try { app.endUndoGroup(); } catch (e2) {}
         return _result(false, "Exception: " + e.toString());

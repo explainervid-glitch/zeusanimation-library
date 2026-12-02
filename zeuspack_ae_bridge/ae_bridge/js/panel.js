@@ -224,7 +224,7 @@
   // ExtensionBundleVersion in CSXS/manifest.xml: the update check tests
   // INEQUALITY against the repo's manifest, so a stale value here reports a
   // phantom "update available" against a repo that has not moved.
-  var PANEL_VERSION   = "1.0.24";
+  var PANEL_VERSION   = "1.0.25";
 
   var updateBtn = document.getElementById("updateBtn");
 
@@ -1188,33 +1188,59 @@
   // Refresh button: it rewrites categories.json, which everyone on the shared
   // root reads, so it stays an explicit user action rather than a side effect
   // of every rename/move/delete reload.
-  function loadPresets(dir, prune, onFail) {
+  //
+  // `auto` marks a load the panel chose by itself (the startup fallback when
+  // the remembered folder can't be opened). Those are NOT remembered: a W:
+  // drive that was briefly offline at launch must not overwrite the folder you
+  // actually picked, or it is lost for every launch after.
+  function loadPresets(dir, prune, onFail, auto) {
     showMessage("Scanning…");
     callHost("zae_listPresets", { path: dir, prune: !!prune }, function (r) {
       if (!r.ok) {
         // A caller can supply a fallback (used on startup when the remembered
         // folder is gone) instead of surfacing the error.
         if (typeof onFail === "function") { onFail(); return; }
-        // Drop the whole view, not just `presets`. Leaving `view` and
-        // `selectedIdx` behind meant a failed scan (an unplugged network root,
-        // say) showed an error while still holding the previous folder's
-        // presets, and Apply Out would happily apply one of them.
+        log("Presets → " + r.message, "err");
+
+        // Switching to a DIFFERENT folder failed: stay in the one you were in.
+        // currentDir only moves on success, so leaving the grid empty with the
+        // dropdown showing the new folder meant Save Animation+, Add Asset and
+        // New Folder quietly wrote into the OLD folder you could no longer see.
+        if (currentDir && dir !== currentDir) {
+          flash("Could not open that folder: " + r.message, true);
+          renderRoots(currentRootId());
+          loadPresets(currentDir);
+          return;
+        }
+
+        // The folder you were IN is gone (an unplugged network root, say).
+        // Drop everything that pointed at it, currentDir included, so nothing
+        // — Apply, a save, a new folder — can still act on it. Leaving `view`
+        // and `selectedIdx` behind meant Apply Out would happily apply one of
+        // the previous folder's presets.
+        currentDir = "";
         presets = [];
         view = [];
         selectedIdx = -1;
+        declaredCats = null;
+        knownFolders = [];
+        activeFolder = null;
+        renderCats();
+        renderRoots(currentRootId());
         showMessage(esc(r.message), true);
-        log("Presets → " + r.message, "err");
         return;
       }
       var prevDir = currentDir;
       currentDir = r.data.path;
       pathSelect.title = currentDir;
-      // Remember the loaded folder so it reopens next time (covers Browse… too).
-      try { localStorage.setItem(LASTDIR_KEY, currentDir); } catch (eLD) {}
       // Show a browsed folder as its own dropdown entry, so the picker reflects
       // what's loaded instead of falling back to a listed root.
       ensureCustomRoot(currentDir);
       renderRoots(currentRootId());
+      // Remember a folder the user moved to, so it reopens next launch. Saved
+      // by the host to a file on disk — see zae_rememberFolder for why
+      // localStorage alone lost it — with localStorage kept as a fallback.
+      if (!auto && !samePath(prevDir, currentDir)) rememberFolder(currentDir);
       // A rescan means the files may have been re-saved, so the tooltips read
       // from them are no longer trustworthy. Cheap to drop: they are re-read
       // lazily, and only for cards someone actually points at.
@@ -1259,10 +1285,16 @@
       var r = roots[i];
       html += '<option value="' + esc(r.id) + '"' + (r.exists ? "" : " disabled")
             + (r.id === selectedId ? " selected" : "") + ">"
-            + esc(r.label) + (r.exists ? "" : " (offline)") + "</option>";
+            + (r.custom ? "📁 " : "") + esc(r.label) + (r.exists ? "" : " (offline)") + "</option>";
     }
     // Browse stays available so a one-off folder doesn't need a code change.
     html += '<option value="__browse">Browse…</option>';
+    // A browsed folder stays listed until you remove it — offer that only
+    // while one is selected, so the list can't be emptied by accident.
+    var cur = rootById(selectedId);
+    if (cur && cur.custom) {
+      html += '<option value="__forget">Remove “' + esc(cur.label) + '” from list</option>';
+    }
     pathSelect.innerHTML = html;
     var sel = rootById(selectedId);
     pathSelect.title = sel ? sel.path : "";
@@ -1313,15 +1345,25 @@
         if (pick.id !== r.data.defaultId) {
           log("Preset root → " + pick.label + " (" + r.data.defaultId + " unavailable)", "err");
         }
-        loadPresets(pick.path);
+        loadPresets(pick.path, false, null, true);   // automatic: not remembered
       }
 
       // Prefer the exact folder loaded last time — this is what keeps a Browse…
-      // folder open across projects/restarts. If it's gone, fall back to a root.
-      var lastDir = null;
-      try { lastDir = localStorage.getItem(LASTDIR_KEY); } catch (eL) {}
-      if (lastDir) loadPresets(lastDir, false, rootPick);
-      else rootPick();
+      // folder open across projects/restarts. The host's settings file wins;
+      // localStorage is the fallback (and the migration path for installs that
+      // only ever saved it there). If it's gone, fall back to a root for this
+      // session without forgetting it.
+      var lastDir = r.data.lastDir || null, fromHost = !!lastDir;
+      if (!lastDir) { try { lastDir = localStorage.getItem(LASTDIR_KEY); } catch (eL) {} }
+      if (lastDir) {
+        // Already on disk when it came from the host, so no need to re-save;
+        // a localStorage-only value is saved through to the host (migration).
+        loadPresets(lastDir, false, function () {
+          log("Last folder → " + lastDir + " could not be opened; it stays in the list", "err");
+          ensureCustomRoot(lastDir, false);
+          rootPick();
+        }, fromHost);
+      } else rootPick();
     });
   }
 
@@ -1334,8 +1376,29 @@
       });
       return;
     }
+    if (v === "__forget") {
+      var gone = rootById(currentRootId());
+      if (!gone || !gone.custom) { renderRoots(currentRootId()); return; }
+      callHost("zae_forgetFolder", { path: gone.path }, function (r) {
+        if (!r.ok) { flash(r.message, true); renderRoots(currentRootId()); return; }
+        try { if (samePath(localStorage.getItem(LASTDIR_KEY), gone.path)) localStorage.removeItem(LASTDIR_KEY); } catch (eF) {}
+        log("Removed " + gone.path + " from the folder list", "ok");
+        flash("Removed from the list (it stays open until you switch)");
+        // The folder stays open for this session, so its entry stays visible
+        // and selected — just no longer remembered, and gone next launch.
+        gone.custom = false;
+        renderRoots(currentRootId());
+      });
+      return;
+    }
     selectRoot(v);
   });
+
+  // Windows paths: case-insensitive, either slash, no trailing separator.
+  function samePath(a, b) {
+    var n = function (p) { return String(p || "").replace(/[\\\/]+$/, "").replace(/\//g, "\\").toLowerCase(); };
+    return !!a && !!b && n(a) === n(b);
+  }
 
   // Last path segment, for labelling a browsed folder in the dropdown.
   function folderName(p) {
@@ -1343,25 +1406,33 @@
     var m = s.split(/[\\/]/);
     return m[m.length - 1] || s;
   }
-  // Register (or update) a single "custom" dropdown entry for a browsed folder
-  // that isn't one of the configured roots, so it shows up and reads as selected.
-  function ensureCustomRoot(path) {
+
+  // Make sure a folder that isn't one of the fixed roots has its own dropdown
+  // entry. The host lists remembered ones itself; this covers a folder opened
+  // this session before that list is re-read. `exists` defaults to true (it
+  // was just opened); the startup fallback passes false for one that wasn't.
+  function ensureCustomRoot(path, exists) {
     if (!path) return;
-    var i;
-    for (i = 0; i < roots.length; i++) {
-      if (roots[i].id !== "__custom" && roots[i].path === path) return;  // already a listed root
+    for (var i = 0; i < roots.length; i++) {
+      if (samePath(roots[i].path, path)) return;      // already listed
     }
-    var entry = { id: "__custom", label: "📁 " + folderName(path), path: path, exists: true };
-    for (i = 0; i < roots.length; i++) {
-      if (roots[i].id === "__custom") { roots[i] = entry; return; }
-    }
-    roots.push(entry);
+    roots.push({ id: "custom:" + path, label: folderName(path), path: path,
+                 exists: exists !== false, custom: true });
   }
 
-  // Which listed root the current directory corresponds to (blank after Browse).
+  // Ask the host to remember a folder on disk; localStorage too, as a fallback
+  // for a host that cannot write its settings file.
+  function rememberFolder(path) {
+    try { localStorage.setItem(LASTDIR_KEY, path); } catch (eLD) {}
+    callHost("zae_rememberFolder", { path: path }, function (r) {
+      if (!r.ok) log("Could not remember the folder: " + r.message, "err");
+    });
+  }
+
+  // Which listed root the current directory corresponds to.
   function currentRootId() {
     for (var i = 0; i < roots.length; i++) {
-      if (roots[i].path && roots[i].path === currentDir) return roots[i].id;
+      if (roots[i].path && samePath(roots[i].path, currentDir)) return roots[i].id;
     }
     return "";
   }
@@ -3361,9 +3432,17 @@
   setToolsOpen(wantTools);
 
   // Control panel starts closed; restore if it was left open.
-  var savedControl = null;
-  try { savedControl = localStorage.getItem(CONTROL_KEY); } catch (e3) {}
-  if (savedControl === "1") setControlOpen(true);
+  // The Control panel is switched off for now: its toggle is hidden and a
+  // saved "open" state is not restored. Flip CONTROL_ENABLED to bring it back;
+  // all of its code is left in place.
+  var CONTROL_ENABLED = false;
+  if (!CONTROL_ENABLED) {
+    controlBtn.style.display = "none";
+  } else {
+    var savedControl = null;
+    try { savedControl = localStorage.getItem(CONTROL_KEY); } catch (e3) {}
+    if (savedControl === "1") setControlOpen(true);
+  }
 
   setPresetsOpen(wantPresets, true);
 
