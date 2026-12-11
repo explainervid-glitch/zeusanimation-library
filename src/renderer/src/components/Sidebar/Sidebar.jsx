@@ -401,24 +401,23 @@ function StyleDropdown({ tree, selectedStyleId, onSelectStyle }) {
         onKeyDown={handleTriggerKey}
         aria-haspopup="listbox"
         aria-expanded={open}
-        className={`w-full flex items-center gap-2 pl-3 pr-2 py-2 rounded-lg border text-left
-          transition-all duration-150 outline-none focus-visible:border-c-accent
-          ${open
-            ? 'bg-c-raised border-c-accent'
-            : 'bg-c-raised border-c-border hover:border-c-border-2 hover:bg-c-hover'}`}
+        className={`w-full flex items-center gap-2 px-3 py-2 rounded-lg border text-left
+          bg-c-accent text-c-on-accent border-c-accent
+          transition-all duration-150 outline-none
+          focus-visible:ring-2 focus-visible:ring-c-accent/50 focus-visible:ring-offset-1 focus-visible:ring-offset-c-surface
+          ${open ? 'shadow-lg shadow-c-accent/30' : 'hover:bg-c-accent-h hover:border-c-accent-h'}`}
       >
-        <span className="w-1 self-stretch rounded-full bg-c-accent flex-shrink-0" />
         <div className="flex-1 min-w-0">
-          <p className="text-[12px] font-bold leading-tight text-c-text truncate">
+          <p className="text-[12px] font-bold leading-tight truncate">
             {selected?.name ?? 'Select a style'}
           </p>
-          <p className="text-[10px] leading-tight text-c-text-3 truncate mt-0.5">
+          <p className="text-[10px] leading-tight text-c-on-accent/70 truncate mt-0.5">
             {selected ? (selected.description || '—') : `${tree.length} styles`}
           </p>
         </div>
         <ChevronDown
           size={14}
-          className={`flex-shrink-0 text-c-text-3 transition-transform duration-200 ${open ? 'rotate-180' : ''}`}
+          className={`flex-shrink-0 text-c-on-accent/70 transition-transform duration-200 ${open ? 'rotate-180' : ''}`}
         />
       </button>
 
