@@ -11,19 +11,33 @@ const useSessionStore = create(
       packIndex:   0,
       styleId:     null,
       category:    null,      // full category object (needs .id to re-select)
-      openTypeIds: [],        // ids of expanded TypeSections in the sidebar
+      // Expanded TypeSections in the sidebar, keyed by asset TYPE
+      // ('background' | 'character' | 'animation' | 'inspiration'), not by
+      // style_type id — so a section opened in one style stays open when you
+      // switch to another style, and survives a rescan (which renumbers ids).
+      openTypes:   [],
 
       setView: ({ packIndex, styleId, category }) =>
         set({ packIndex, styleId, category }),
 
-      toggleOpenType: (id, isOpen) =>
+      toggleOpenType: (type, isOpen) =>
         set((state) => ({
-          openTypeIds: isOpen
-            ? Array.from(new Set([...state.openTypeIds, id]))
-            : state.openTypeIds.filter((x) => x !== id),
+          openTypes: isOpen
+            ? Array.from(new Set([...state.openTypes, type]))
+            : state.openTypes.filter((x) => x !== type),
         })),
     }),
-    { name: 'session-view' }
+    {
+      name: 'session-view',
+      // v1: openTypeIds (per-style numeric ids) → openTypes (type keys). The
+      // old ids can't be mapped to a type here, so start with all collapsed.
+      version: 1,
+      migrate: (persisted) => {
+        const next = { ...(persisted || {}), openTypes: [] }
+        delete next.openTypeIds
+        return next
+      },
+    }
   )
 )
 

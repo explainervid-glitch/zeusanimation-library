@@ -70,8 +70,10 @@ function CategoryItem({ category, styleId, type, styleTypeId, isUncategorized })
 function TypeSection({ typeData, styleId }) {
   const toggleOpenType = useSessionStore(s => s.toggleOpenType)
   const startTypeBatch = useBatchStore(s => s.startTypeBatch)
-  // Init from the persisted session so expanded sections restore on launch.
-  const [open, setOpen] = useState(() => useSessionStore.getState().openTypeIds.includes(typeData.id))
+  // Expanded state is remembered per asset TYPE (not per style), so opening
+  // Background in one style keeps it open after switching styles — and it is
+  // persisted, so it also restores on launch.
+  const open = useSessionStore(s => s.openTypes.includes(typeData.type))
   const [editCatOpen, setEditCatOpen] = useState(false)
   const [menuPos, setMenuPos]         = useState(null)   // { x, y } | null
   const [loadingBatch, setLoadingBatch] = useState(false)
@@ -81,13 +83,7 @@ function TypeSection({ typeData, styleId }) {
     .filter(c => c.name !== '⚠ Uncategorized')
     .reduce((sum, c) => sum + (c.asset_count || 0), 0)
 
-  const handleToggle = () => {
-    setOpen(o => {
-      const next = !o
-      toggleOpenType(typeData.id, next)
-      return next
-    })
-  }
+  const handleToggle = () => toggleOpenType(typeData.type, !open)
 
   const handleContextMenu = (e) => {
     e.preventDefault()
