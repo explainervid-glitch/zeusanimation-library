@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect } from 'react'
 import {
-  ChevronDown, ChevronRight, ChevronLeft, Image,
+  ChevronDown, ChevronRight, Image,
   Pencil, Check, X, PersonStanding, Users, PanelLeftClose, PanelLeftOpen, Lightbulb, Sparkles, Link2,
 } from 'lucide-react'
 import useAssetStore from '../../store/useAssetStore'
@@ -14,13 +14,13 @@ const TYPE_ICON = {
   background: <Image          size={13} />,
   character:  <Users          size={13} />,
   animation:  <PersonStanding size={13} />,
-  inspiration: <Lightbulb       size={13} />,
+  inspiration: <Lightbulb       size={13} />,
 }
 const TYPE_LABEL = {
   background: 'Background',
   character:  'Character',
   animation:  'Movement',
-  inspiration: 'Inspiration',
+  inspiration: 'Inspiration',
 }
 
 // ─── CATEGORY ITEM ────────────────────────────────────────────
@@ -205,22 +205,19 @@ function TypeSection({ typeData, styleId }) {
   )
 }
 
-// ─── STYLE PILL ───────────────────────────────────────────────
-const PILL_WIDTH = 150
+// ─── STYLE DROPDOWN ───────────────────────────────────────────
+// Picks the active style. The trigger shows the current style (name +
+// description); the menu lists every style, each with an inline rename.
+// Keyboard: ↑/↓ move, Enter picks, Esc closes. A filter box appears once the
+// list is long enough to be worth searching.
+const FILTER_THRESHOLD = 6
 
-function StylePill({ style, isSelected, onClick, onRename }) {
-  const [editing, setEditing]  = useState(false)
-  const [nameVal, setNameVal]  = useState(style.name)
-  const [descVal, setDescVal]  = useState(style.description || '')
-  const nameRef                = useRef(null)
-
-  // Sync jika prop berubah dari luar (setelah save berhasil)
-  useEffect(() => {
-    if (!editing) {
-      setNameVal(style.name)
-      setDescVal(style.description || '')
-    }
-  }, [style.name, style.description, editing])
+function StyleRow({ style, isSelected, isActive, onPick, onRename, onHover }) {
+  const [editing, setEditing] = useState(false)
+  const [nameVal, setNameVal] = useState(style.name)
+  const [descVal, setDescVal] = useState(style.description || '')
+  const nameRef               = useRef(null)
+  const rowRef                = useRef(null)
 
   useEffect(() => {
     if (editing && nameRef.current) {
@@ -228,6 +225,11 @@ function StylePill({ style, isSelected, onClick, onRename }) {
       nameRef.current.select()
     }
   }, [editing])
+
+  // Keep the keyboard-highlighted row in view while arrowing through a long list.
+  useEffect(() => {
+    if (isActive) rowRef.current?.scrollIntoView({ block: 'nearest' })
+  }, [isActive])
 
   const startEdit = (e) => {
     e.stopPropagation()
@@ -239,22 +241,20 @@ function StylePill({ style, isSelected, onClick, onRename }) {
   const confirmEdit = async (e) => {
     e?.stopPropagation()
     const nameTrimmed = nameVal.trim()
-    const descTrimmed = descVal.trim()
-    if (nameTrimmed) {
-      // Selalu kirim bahkan jika tidak berubah agar deskripsi tersimpan
-      await onRename(style.id, nameTrimmed, descTrimmed)
-    }
+    // Always send, even if unchanged, so the description is saved too.
+    if (nameTrimmed) await onRename(style.id, nameTrimmed, descVal.trim())
     setEditing(false)
   }
 
   const cancelEdit = (e) => {
     e?.stopPropagation()
-    setNameVal(style.name)
-    setDescVal(style.description || '')
     setEditing(false)
   }
 
-  const handleKeyDown = (e) => {
+  // Stop propagation so the menu's own arrow/Enter/Esc handling doesn't fire
+  // while typing a name.
+  const handleEditKey = (e) => {
+    e.stopPropagation()
     if (e.key === 'Enter' && !e.shiftKey) confirmEdit()
     if (e.key === 'Escape') cancelEdit()
   }
@@ -262,43 +262,34 @@ function StylePill({ style, isSelected, onClick, onRename }) {
   if (editing) {
     return (
       <div
-        className="flex flex-col items-center gap-1.5 p-2 rounded-lg border border-c-accent bg-c-raised snap-start flex-shrink-0"
-        style={{ width: PILL_WIDTH }}
-        onClick={e => e.stopPropagation()}
+        ref={rowRef}
+        className="flex flex-col gap-1.5 px-2.5 py-2 mx-1 rounded-md border border-c-accent bg-c-raised"
+        onClick={(e) => e.stopPropagation()}
       >
-        {/* Name input */}
         <input
           ref={nameRef}
           value={nameVal}
-          onChange={e => setNameVal(e.target.value)}
-          onKeyDown={handleKeyDown}
-          placeholder="Nama style"
-          className="w-full bg-transparent text-c-text text-xs font-semibold
-            text-center outline-none border-b border-c-accent/60 pb-0.5"
+          onChange={(e) => setNameVal(e.target.value)}
+          onKeyDown={handleEditKey}
+          placeholder="Style name"
+          className="w-full bg-transparent text-c-text text-xs font-semibold outline-none
+            border-b border-c-accent/60 pb-0.5"
         />
-
-        {/* Description input */}
         <input
           value={descVal}
-          onChange={e => setDescVal(e.target.value)}
-          onKeyDown={handleKeyDown}
+          onChange={(e) => setDescVal(e.target.value)}
+          onKeyDown={handleEditKey}
           placeholder="Description"
-          className="w-full bg-transparent text-c-text-3 text-[9px]
-            text-center outline-none border-b border-c-border-2 pb-0.5"
+          className="w-full bg-transparent text-c-text-3 text-[10px] outline-none
+            border-b border-c-border-2 pb-0.5"
         />
-
-        {/* Buttons */}
         <div className="flex gap-3 pt-0.5">
-          <button
-            onClick={confirmEdit}
-            className="flex items-center gap-1 text-[10px] text-c-accent hover:text-c-accent-h"
-          >
+          <button onClick={confirmEdit}
+            className="flex items-center gap-1 text-[10px] text-c-accent hover:text-c-accent-h">
             <Check size={11} /> Save
           </button>
-          <button
-            onClick={cancelEdit}
-            className="flex items-center gap-1 text-[10px] text-c-text-4 hover:text-c-text-2"
-          >
+          <button onClick={cancelEdit}
+            className="flex items-center gap-1 text-[10px] text-c-text-4 hover:text-c-text-2">
             <X size={11} /> Cancel
           </button>
         </div>
@@ -308,156 +299,165 @@ function StylePill({ style, isSelected, onClick, onRename }) {
 
   return (
     <div
-      onClick={onClick}
-      style={{ width: PILL_WIDTH }}
-      className={`
-        group/pill relative snap-start flex-shrink-0 cursor-pointer
-        flex flex-col items-center justify-center gap-0.5
-        px-2 py-2.5 rounded-lg border
-        transition-all duration-150
-        ${isSelected
-          ? 'bg-c-accent text-c-on-accent border-c-accent'
-          : 'bg-c-raised text-c-text-2 border-c-border hover:border-c-border-2 hover:text-c-text hover:bg-c-hover'
-        }
-      `}
+      ref={rowRef}
+      role="option"
+      aria-selected={isSelected}
+      onClick={() => onPick(style.id)}
+      onMouseEnter={onHover}
+      className={`group/row relative flex items-center gap-2 px-2.5 py-1.5 mx-1 rounded-md cursor-pointer
+        transition-colors duration-100
+        ${isActive ? 'bg-c-hover' : ''}
+        ${isSelected ? 'text-c-text' : 'text-c-text-2'}`}
     >
-      {/* Nama style */}
-      <span className="text-[12px] font-bold leading-tight text-center w-full truncate">
-        {style.name}
+      {/* Selection marker — fixed width so names stay aligned */}
+      <span className="w-3 flex-shrink-0 flex justify-center">
+        {isSelected && <Check size={12} className="text-c-accent" />}
       </span>
 
-      {/* Deskripsi */}
-      <span className={`text-[10px] leading-tight text-center w-full truncate
-        ${isSelected ? 'text-c-on-accent/70' : 'text-c-text-2'}`}
-      >
-        {style.description || '—'}
-      </span>
+      <div className="flex-1 min-w-0">
+        <p className={`text-[12px] leading-tight truncate ${isSelected ? 'font-bold' : 'font-medium'}`}>
+          {style.name}
+        </p>
+        <p className="text-[10px] leading-tight truncate text-c-text-3 mt-0.5">
+          {style.description || '—'}
+        </p>
+      </div>
 
-      {/* Edit button */}
       <button
         onClick={startEdit}
-        className={`
-          absolute top-1 right-1 p-0.5
-          opacity-0 group-hover/pill:opacity-100 transition-opacity
-          ${isSelected ? 'text-c-on-accent/60 hover:text-c-on-accent' : 'text-c-text-4 hover:text-c-text-2'}
-        `}
-        title="Edit nama dan deskripsi"
+        className="flex-shrink-0 p-1 rounded opacity-0 group-hover/row:opacity-100
+          text-c-text-4 hover:text-c-text-2 hover:bg-c-raised transition-opacity"
+        title="Edit name and description"
       >
-        <Pencil size={9} />
+        <Pencil size={10} />
       </button>
     </div>
   )
 }
 
-// ─── STYLE SCROLL BAR ─────────────────────────────────────────
-function StyleScrollBar({ tree, selectedStyleId, onSelectStyle }) {
-  const { renameStyle } = useAssetStore()
-  const scrollRef       = useRef(null)
-  const [canLeft, setCanLeft]   = useState(false)
-  const [canRight, setCanRight] = useState(false)
+function StyleDropdown({ tree, selectedStyleId, onSelectStyle }) {
+  const { renameStyle }       = useAssetStore()
+  const [open, setOpen]       = useState(false)
+  const [filter, setFilter]   = useState('')
+  const [active, setActive]   = useState(-1)   // keyboard-highlighted row index
+  const rootRef               = useRef(null)
+  const filterRef             = useRef(null)
+  const triggerRef            = useRef(null)
 
-  const updateArrows = () => {
-    const el = scrollRef.current
-    if (!el) return
-    setCanLeft(el.scrollLeft > 4)
-    setCanRight(el.scrollLeft < el.scrollWidth - el.clientWidth - 4)
+  const selected  = tree.find((s) => s.id === selectedStyleId) || null
+  const showFilter = tree.length > FILTER_THRESHOLD
+  const q          = filter.trim().toLowerCase()
+  const visible    = q
+    ? tree.filter((s) => `${s.name} ${s.description || ''}`.toLowerCase().includes(q))
+    : tree
+
+  // Close on outside click.
+  useEffect(() => {
+    if (!open) return
+    const handler = (e) => { if (!rootRef.current?.contains(e.target)) setOpen(false) }
+    document.addEventListener('mousedown', handler)
+    return () => document.removeEventListener('mousedown', handler)
+  }, [open])
+
+  // Focus the filter box (or the list) on open so the keyboard works at once.
+  useEffect(() => {
+    if (!open) return
+    const t = setTimeout(() => (filterRef.current ?? rootRef.current?.querySelector('[role=listbox]'))?.focus(), 0)
+    return () => clearTimeout(t)
+  }, [open])
+
+  // Opening resets the filter and starts the highlight on the current style.
+  const openMenu = () => {
+    setFilter('')
+    setActive(Math.max(0, tree.findIndex((s) => s.id === selectedStyleId)))
+    setOpen(true)
+  }
+  const toggleMenu = () => (open ? setOpen(false) : openMenu())
+
+  const pick = (id) => {
+    onSelectStyle(id)
+    setOpen(false)
+    triggerRef.current?.focus()
   }
 
-  useEffect(() => {
-    const el = scrollRef.current
-    if (!el) return
-    updateArrows()
-    el.addEventListener('scroll', updateArrows)
-    window.addEventListener('resize', updateArrows)
-    return () => {
-      el.removeEventListener('scroll', updateArrows)
-      window.removeEventListener('resize', updateArrows)
-    }
-  }, [tree])
+  const handleMenuKey = (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); setOpen(false); triggerRef.current?.focus(); return }
+    if (!visible.length) return
+    if (e.key === 'ArrowDown') { e.preventDefault(); setActive((i) => (i + 1) % visible.length) }
+    if (e.key === 'ArrowUp')   { e.preventDefault(); setActive((i) => (i - 1 + visible.length) % visible.length) }
+    if (e.key === 'Enter')     { e.preventDefault(); const s = visible[active]; if (s) pick(s.id) }
+  }
 
-  useEffect(() => {
-    const el = scrollRef.current
-    if (!el) return
-    const onWheel = (e) => {
-      if (e.deltaY === 0) return
-      e.preventDefault()
-      el.scrollBy({ left: e.deltaY * 1.5, behavior: 'smooth' })
-    }
-    el.addEventListener('wheel', onWheel, { passive: false })
-    return () => el.removeEventListener('wheel', onWheel)
-  }, [])
-
-  useEffect(() => {
-    if (!scrollRef.current || selectedStyleId === null) return
-    const idx = tree.findIndex(s => s.id === selectedStyleId)
-    if (idx < 0) return
-    const pills = scrollRef.current.querySelectorAll('[data-pill]')
-    pills[idx]?.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' })
-  }, [selectedStyleId])
-
-  const scroll = (dir) => {
-    scrollRef.current?.scrollBy({ left: dir * (PILL_WIDTH + 6), behavior: 'smooth' })
+  const handleTriggerKey = (e) => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); openMenu() }
   }
 
   return (
-    <div className="border-b border-c-border flex-shrink-0">
-      <div className="flex items-center gap-1 px-2 pt-2">
-        <button
-          onClick={() => scroll(-1)}
-          disabled={!canLeft}
-          className={`flex-shrink-0 p-0.5 rounded transition-all
-            ${canLeft
-              ? 'text-c-text-3 hover:text-c-text hover:bg-c-raised'
-              : 'text-c-text-4 opacity-30 cursor-default'
-            }`}
-        >
-          <ChevronLeft size={13} />
-        </button>
+    <div ref={rootRef} className="relative px-2 py-2 border-b border-c-border flex-shrink-0">
+      {/* Trigger — the current style */}
+      <button
+        ref={triggerRef}
+        onClick={toggleMenu}
+        onKeyDown={handleTriggerKey}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        className={`w-full flex items-center gap-2 pl-3 pr-2 py-2 rounded-lg border text-left
+          transition-all duration-150 outline-none focus-visible:border-c-accent
+          ${open
+            ? 'bg-c-raised border-c-accent'
+            : 'bg-c-raised border-c-border hover:border-c-border-2 hover:bg-c-hover'}`}
+      >
+        <span className="w-1 self-stretch rounded-full bg-c-accent flex-shrink-0" />
+        <div className="flex-1 min-w-0">
+          <p className="text-[12px] font-bold leading-tight text-c-text truncate">
+            {selected?.name ?? 'Select a style'}
+          </p>
+          <p className="text-[10px] leading-tight text-c-text-3 truncate mt-0.5">
+            {selected ? (selected.description || '—') : `${tree.length} styles`}
+          </p>
+        </div>
+        <ChevronDown
+          size={14}
+          className={`flex-shrink-0 text-c-text-3 transition-transform duration-200 ${open ? 'rotate-180' : ''}`}
+        />
+      </button>
 
+      {/* Menu */}
+      {open && (
         <div
-          ref={scrollRef}
-          className="flex gap-1.5 overflow-x-auto flex-1
-            scroll-smooth snap-x snap-mandatory
-            [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          className="absolute left-2 right-2 top-full -mt-1 z-30
+            bg-c-surface border border-c-border-2 rounded-lg shadow-2xl overflow-hidden"
+          onKeyDown={handleMenuKey}
         >
-          {tree.map(style => (
-            <div key={style.id} data-pill>
-              <StylePill
-                style={style}
-                isSelected={style.id === selectedStyleId}
-                onClick={() => onSelectStyle(style.id)}
-                onRename={renameStyle}
+          {showFilter && (
+            <div className="p-1.5 border-b border-c-border">
+              <input
+                ref={filterRef}
+                value={filter}
+                onChange={(e) => { setFilter(e.target.value); setActive(0) }}
+                placeholder={`Filter ${tree.length} styles…`}
+                className="w-full px-2 py-1 rounded-md text-[11px] bg-c-raised text-c-text
+                  placeholder-c-text-4 border border-c-border focus:border-c-accent outline-none"
               />
             </div>
-          ))}
-        </div>
+          )}
 
-        <button
-          onClick={() => scroll(1)}
-          disabled={!canRight}
-          className={`flex-shrink-0 p-0.5 rounded transition-all
-            ${canRight
-              ? 'text-c-text-3 hover:text-c-text hover:bg-c-raised'
-              : 'text-c-text-4 opacity-30 cursor-default'
-            }`}
-        >
-          <ChevronRight size={13} />
-        </button>
-      </div>
-
-      {tree.length > 1 && (
-        <div className="flex justify-center gap-1 py-1.5">
-          {tree.map(style => (
-            <button
-              key={style.id}
-              onClick={() => onSelectStyle(style.id)}
-              className={`rounded-full transition-all duration-200
-                ${style.id === selectedStyleId
-                  ? 'bg-c-accent w-3 h-1.5'
-                  : 'bg-c-border-2 w-1.5 h-1.5 hover:bg-c-text-4'
-                }`}
-            />
-          ))}
+          <div role="listbox" tabIndex={-1} className="max-h-72 overflow-y-auto py-1 outline-none">
+            {visible.map((style, i) => (
+              <StyleRow
+                key={style.id}
+                style={style}
+                isSelected={style.id === selectedStyleId}
+                isActive={i === active}
+                onHover={() => setActive(i)}
+                onPick={pick}
+                onRename={renameStyle}
+              />
+            ))}
+            {!visible.length && (
+              <p className="px-3 py-2 text-[11px] text-c-text-4">No styles match “{filter}”.</p>
+            )}
+          </div>
         </div>
       )}
     </div>
@@ -561,9 +561,9 @@ export default function Sidebar() {
             </button>
           </div>
 
-          {/* Style horizontal scroll */}
+          {/* Style picker */}
           {!treeLoading && !scanning && tree.length > 0 && (
-            <StyleScrollBar
+            <StyleDropdown
               tree={tree}
               selectedStyleId={selectedStyleId}
               onSelectStyle={handleSelectStyle}
